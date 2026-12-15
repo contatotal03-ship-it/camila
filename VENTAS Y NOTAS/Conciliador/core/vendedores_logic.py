@@ -323,11 +323,26 @@ def _construir_resumen_balance_desde_cuentas(cuentas, client_to_cc=None, reglas_
     otros_ingresos = []
     cuentas_ya_en_otros = set()
 
-    if ces_mov_ok or ces_rep_ok:
-        cta_ces_lbl = "41800103 y 41800104" if (ces_mov_ok and ces_rep_ok) else ("41800103" if ces_mov_ok else "41800104")
-        otros_ingresos.append({"concepto": "Cesantías de movilidad y repuestos", "cuentas": cta_ces_lbl, "debito": cesantias_mov_deb + cesantias_rep_deb, "credito": cesantias_mov_cred + cesantias_rep_cred, "valor": total_cesantias, "detalle": f"Movilidad: ${cesantias_mov:,.2f} + Repuestos: ${cesantias_rep:,.2f}"})
-        if ces_mov_ok: cuentas_ya_en_otros.add("41800103")
-        if ces_rep_ok: cuentas_ya_en_otros.add("41800104")
+    if ces_mov_ok:
+        otros_ingresos.append({
+            "concepto": "Cesantías comercial movilidad",
+            "cuentas": "41800103",
+            "debito": cesantias_mov_deb,
+            "credito": cesantias_mov_cred,
+            "valor": cesantias_mov,
+            "detalle": "Cesantías comercial movilidad (Crédito - Débito)",
+        })
+        cuentas_ya_en_otros.add("41800103")
+    if ces_rep_ok:
+        otros_ingresos.append({
+            "concepto": "Cesantías comercial repuestos",
+            "cuentas": "41800104",
+            "debito": cesantias_rep_deb,
+            "credito": cesantias_rep_cred,
+            "valor": cesantias_rep,
+            "detalle": "Cesantías comercial repuestos (Crédito - Débito)",
+        })
+        cuentas_ya_en_otros.add("41800104")
 
     if _in_otros_auto("42253001"):
         otros_ingresos.append({"concepto": "Comisiones", "cuentas": "42253001", "debito": comisiones_deb, "credito": comisiones_cred, "valor": comisiones, "detalle": "Por ingresos para terceros (Crédito - Débito)"})
@@ -2882,6 +2897,24 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
         for c in range(2, 13):
             ws.cell(r, c).fill = fill_banner
 
+    # Pre-calcular filas de Otros Ingresos separados cuenta por cuenta (a partir de fila 27)
+    oi_items_dash = []
+    if tb_data and tb_data.get("otros_ingresos"):
+        for idx_oi, item_oi in enumerate(tb_data["otros_ingresos"]):
+            val_oi_i = float(item_oi.get("valor", 0.0) or 0.0)
+            deb_oi_i = float(item_oi.get("debito", 0.0) or 0.0)
+            cred_oi_i = float(item_oi.get("credito", 0.0) or 0.0)
+            if abs(val_oi_i) < 0.005 and abs(deb_oi_i) < 0.005 and abs(cred_oi_i) < 0.005:
+                continue
+            oi_items_dash.append((idx_oi, item_oi))
+
+    r_oi_start = 27
+    if oi_items_dash:
+        r_tot_oi = r_oi_start + len(oi_items_dash)
+    else:
+        r_tot_oi = r_oi_start
+    r_gt = r_tot_oi + 1
+
     # 2. TARJETAS KPI REDISEÑADAS Y AMPLIAS (Filas 5 a 7)
     # Card 1: B-C (width 42)
     # Card 2: D-E (width 36)
@@ -2891,8 +2924,8 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
     val_fn = "=E24"
     val_cv = "=E25"
     val_ub = "=E26"
-    val_oi = "=E27"
-    val_gt = "=E28"
+    val_oi = f"=E{r_tot_oi}"
+    val_gt = f"=E{r_gt}"
 
     kpis = [
         (2, 3, "FACTURACIÓN NETA", val_fn, "Facturas - Notas Crédito + ND", C_NAVY_DARK, med_navy),
@@ -3081,33 +3114,81 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
     c_ub_p.font = f_total; c_ub_p.alignment = a_right; c_ub_p.number_format = NF_PCT; c_ub_p.fill = fill_tot; c_ub_p.border = b_grid
     ws.row_dimensions[26].height = 22
 
-    # Fila Otros Ingresos (Fila 27)
-    ws.cell(27, 2, "(+) OTROS INGRESOS DEL BALANCE").font = f_td_bold
-    ws.cell(27, 2).alignment = a_left; ws.cell(27, 2).fill = fill_white; ws.cell(27, 2).border = b_grid
-    c_cta_oi = ws.cell(27, 3, "4180 / 42")
-    c_cta_oi.font = f_td; c_cta_oi.alignment = a_center; c_cta_oi.fill = fill_white; c_cta_oi.border = b_grid; c_cta_oi.number_format = "@"
-    c_tip_oi = ws.cell(27, 4, "No Operacional")
-    c_tip_oi.font = f_td; c_tip_oi.alignment = a_center; c_tip_oi.fill = fill_white; c_tip_oi.border = b_grid
+    # Filas de Otros Ingresos SEPARADAS CUENTA POR CUENTA (a partir de Fila 27)
+    if oi_items_dash:
+        for offset_oi, (idx_oi, item_oi) in enumerate(oi_items_dash):
+            r_cur_oi = r_oi_start + offset_oi
+            r_fill_oi = fill_zebra if offset_oi % 2 == 1 else fill_white
+            conc_raw = str(item_oi.get("concepto") or "").strip()
+            cta_raw = str(item_oi.get("cuentas") or "").strip()
+            # Extraer código PUC limpio (ej. '42354001 (Supermotos UMA)' -> 42354001)
+            m_puc_oi = re.match(r"^(\d{4,10})", cta_raw)
+            cta_clean = int(m_puc_oi.group(1)) if m_puc_oi else cta_raw
+            val_oi_num = float(item_oi.get("valor", 0.0) or 0.0)
+            es_resta_oi = (val_oi_num < 0) or str(cta_clean).startswith("4275") or conc_raw.upper().startswith("DEVOLUCI")
+            if conc_raw.startswith(("(+)", "(-)")):
+                lbl_oi = conc_raw
+            else:
+                lbl_oi = f"(-) {conc_raw}" if es_resta_oi else f"(+) {conc_raw}"
+            tipo_oi = "Dev. Otros Ing." if es_resta_oi else "No Operacional"
 
-    c_oi_v = ws.cell(27, 5, "='Otros Ingresos y Balance'!E20" if tb_data else 0.0)
-    c_oi_v.font = f_td_bold; c_oi_v.alignment = a_right; c_oi_v.number_format = NF_CURR; c_oi_v.fill = fill_white; c_oi_v.border = b_grid
+            ws.cell(r_cur_oi, 2, lbl_oi).font = f_td
+            ws.cell(r_cur_oi, 2).alignment = a_left; ws.cell(r_cur_oi, 2).fill = r_fill_oi; ws.cell(r_cur_oi, 2).border = b_grid
 
-    c_oi_p = ws.cell(27, 6, "=E27/$E$24")
-    c_oi_p.font = f_td; c_oi_p.alignment = a_right; c_oi_p.number_format = NF_PCT; c_oi_p.fill = fill_white; c_oi_p.border = b_grid
-    ws.row_dimensions[27].height = 20
+            c_cta_oi = ws.cell(r_cur_oi, 3, cta_clean)
+            c_cta_oi.font = f_td; c_cta_oi.alignment = a_center; c_cta_oi.fill = r_fill_oi; c_cta_oi.border = b_grid
+            c_cta_oi.number_format = "0" if isinstance(cta_clean, int) else "@"
 
-    # Fila Gran Total Resultado Consolidado (Fila 28)
-    ws.cell(28, 2, "(=) RESULTADO INTEGRAL DEL PERIODO").font = Font(name=FONT_NAME, size=9, bold=True, color=C_WHITE)
-    ws.cell(28, 2).fill = fill_banner; ws.cell(28, 2).alignment = a_left; ws.cell(28, 2).border = b_double_bottom
+            c_tip_oi = ws.cell(r_cur_oi, 4, tipo_oi)
+            c_tip_oi.font = f_td; c_tip_oi.alignment = a_center; c_tip_oi.fill = r_fill_oi; c_tip_oi.border = b_grid
+
+            # Enlace directo a la fila exacta de esa cuenta en 'Otros Ingresos y Balance' (Sección 2 inicia en fila 27, col F)
+            c_oi_v = ws.cell(r_cur_oi, 5, f"='Otros Ingresos y Balance'!F{27 + idx_oi}")
+            c_oi_v.font = f_td; c_oi_v.alignment = a_right; c_oi_v.number_format = NF_CURR; c_oi_v.fill = r_fill_oi; c_oi_v.border = b_grid
+
+            c_oi_p = ws.cell(r_cur_oi, 6, f"=E{r_cur_oi}/$E$24")
+            c_oi_p.font = f_td; c_oi_p.alignment = a_right; c_oi_p.number_format = NF_PCT; c_oi_p.fill = r_fill_oi; c_oi_p.border = b_grid
+            ws.row_dimensions[r_cur_oi].height = 20
+
+        # Fila Subtotal Otros Ingresos (r_tot_oi)
+        ws.cell(r_tot_oi, 2, "(=) TOTAL OTROS INGRESOS DEL BALANCE").font = f_total
+        ws.cell(r_tot_oi, 2).alignment = a_left; ws.cell(r_tot_oi, 2).fill = fill_tot; ws.cell(r_tot_oi, 2).border = b_grid
+        c_cnt_oi = ws.cell(r_tot_oi, 3, f"{len(oi_items_dash)} Cuentas")
+        c_cnt_oi.font = f_total; c_cnt_oi.alignment = a_center; c_cnt_oi.fill = fill_tot; c_cnt_oi.border = b_grid
+        c_sub_tip = ws.cell(r_tot_oi, 4, "No Operacional")
+        c_sub_tip.font = f_total; c_sub_tip.alignment = a_center; c_sub_tip.fill = fill_tot; c_sub_tip.border = b_grid
+
+        c_oi_tot_v = ws.cell(r_tot_oi, 5, f"=SUM(E{r_oi_start}:E{r_tot_oi - 1})")
+        c_oi_tot_v.font = f_total; c_oi_tot_v.alignment = a_right; c_oi_tot_v.number_format = NF_CURR; c_oi_tot_v.fill = fill_tot; c_oi_tot_v.border = b_grid
+
+        c_oi_tot_p = ws.cell(r_tot_oi, 6, f"=E{r_tot_oi}/$E$24")
+        c_oi_tot_p.font = f_total; c_oi_tot_p.alignment = a_right; c_oi_tot_p.number_format = NF_PCT; c_oi_tot_p.fill = fill_tot; c_oi_tot_p.border = b_grid
+        ws.row_dimensions[r_tot_oi].height = 22
+    else:
+        ws.cell(r_tot_oi, 2, "(+) OTROS INGRESOS DEL BALANCE (Sin Balance)").font = f_td_bold
+        ws.cell(r_tot_oi, 2).alignment = a_left; ws.cell(r_tot_oi, 2).fill = fill_white; ws.cell(r_tot_oi, 2).border = b_grid
+        c_cta_oi = ws.cell(r_tot_oi, 3, "-")
+        c_cta_oi.font = f_td; c_cta_oi.alignment = a_center; c_cta_oi.fill = fill_white; c_cta_oi.border = b_grid
+        c_tip_oi = ws.cell(r_tot_oi, 4, "No Operacional")
+        c_tip_oi.font = f_td; c_tip_oi.alignment = a_center; c_tip_oi.fill = fill_white; c_tip_oi.border = b_grid
+        c_oi_v = ws.cell(r_tot_oi, 5, 0.0)
+        c_oi_v.font = f_td_bold; c_oi_v.alignment = a_right; c_oi_v.number_format = NF_CURR; c_oi_v.fill = fill_white; c_oi_v.border = b_grid
+        c_oi_p = ws.cell(r_tot_oi, 6, f"=E{r_tot_oi}/$E$24")
+        c_oi_p.font = f_td; c_oi_p.alignment = a_right; c_oi_p.number_format = NF_PCT; c_oi_p.fill = fill_white; c_oi_p.border = b_grid
+        ws.row_dimensions[r_tot_oi].height = 20
+
+    # Fila Gran Total Resultado Consolidado (r_gt)
+    ws.cell(r_gt, 2, "(=) RESULTADO INTEGRAL DEL PERIODO").font = Font(name=FONT_NAME, size=9, bold=True, color=C_WHITE)
+    ws.cell(r_gt, 2).fill = fill_banner; ws.cell(r_gt, 2).alignment = a_left; ws.cell(r_gt, 2).border = b_double_bottom
     for col_i in range(3, 5):
-        c = ws.cell(28, col_i, "CONSOLIDADO"); c.font = Font(name=FONT_NAME, size=8, bold=True, color=C_WHITE); c.alignment = a_center; c.fill = fill_banner; c.border = b_double_bottom
+        c = ws.cell(r_gt, col_i, "CONSOLIDADO"); c.font = Font(name=FONT_NAME, size=8, bold=True, color=C_WHITE); c.alignment = a_center; c.fill = fill_banner; c.border = b_double_bottom
 
-    c_gt_v = ws.cell(28, 5, "=E26+E27")
+    c_gt_v = ws.cell(r_gt, 5, f"=E26+E{r_tot_oi}")
     c_gt_v.font = Font(name=FONT_NAME, size=9, bold=True, color=C_WHITE); c_gt_v.alignment = a_right; c_gt_v.number_format = NF_CURR; c_gt_v.fill = fill_banner; c_gt_v.border = b_double_bottom
 
-    c_gt_p = ws.cell(28, 6, "=E28/$E$24")
+    c_gt_p = ws.cell(r_gt, 6, f"=E{r_gt}/$E$24")
     c_gt_p.font = Font(name=FONT_NAME, size=9, bold=True, color=C_WHITE); c_gt_p.alignment = a_right; c_gt_p.number_format = NF_PCT; c_gt_p.fill = fill_banner; c_gt_p.border = b_double_bottom
-    ws.row_dimensions[28].height = 24
+    ws.row_dimensions[r_gt].height = 24
     start_sed_r = 7 # fila inicial en Consolidado por Sede
     for s_i, sede_nom in enumerate(sedes):
         idx_r = 16 + s_i
@@ -3164,7 +3245,7 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
         chart_doughnut.set_categories(cats_d)
         chart_doughnut.width = 14
         chart_doughnut.height = 8.5
-        chart_row = max(30, tot_r_sed + 2)
+        chart_row = max(r_gt + 2, tot_r_sed + 2)
         ws.add_chart(chart_doughnut, f"B{chart_row}")
 
         chart_bar = BarChart()
@@ -3186,7 +3267,7 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
 
     # ANCHOS DE COLUMNA PREMIUM (AMPLITUD TOTAL PARA CERO DESBORDAMIENTOS)
     ws.column_dimensions["A"].width = 2
-    ws.column_dimensions["B"].width = 28
+    ws.column_dimensions["B"].width = 38
     ws.column_dimensions["C"].width = 14
     ws.column_dimensions["D"].width = 16
     ws.column_dimensions["E"].width = 20
@@ -4028,35 +4109,6 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
             header_row = r
             break
 
-    # Diccionarios de corrección y homologación
-    cc_fix = {
-        "FECH8593": "Granada Mobility",
-        "FERP5759": "San Jose",
-        "FERP5750": "San Jose",
-        "FECH8548": "Granada",
-        "FERP5740": "Granada Mobility",
-        "FEMG563": "Granada Mobility",
-        "FERP5730": "San Jose",
-        "FERP5703": "San Jose",
-        "FEGM298": "Granada Mobility",
-    }
-
-    vendor_cc_map = {
-        "BELLANIT CUELLAR ARTUNDUAGA": "Granada",
-        "BRAYAN YAAN ANGULO ROJAS": "Villavicencio",
-        "CH MOTOS": "Villavicencio",
-        "ELKIN OSWALDO BRICEÑO BOGOTA": "Villavicencio",
-        "FABIO LEONARDO ABRIL RODRIGUEZ": "Granada Mobility",
-        "JAIME EDUARDO  OROZCO CHAVARRO": "Granada",
-        "JENNIFER MALDONADO SALAZAR": "San Jose",
-        "JORMAN ESTIBEN BEDOYA GALLEGO": "Villavicencio",
-        "KAREN LORENA ROA GUTIERREZ": "San Jose",
-        "KELLY JOHANA BELLO GAÑAN": "San Martin",
-        "LILIANA DEL PILAR MENDOZA GUEVARA": "San Jose",
-        "MAILYN YORGELY CONTRERAS CARDENAS": "San Jose",
-        "STIVEN ENRIQUE FLOREZ ROMERO": "Granada",
-    }
-
     # 1. Leer todas las filas del archivo principal y de notas separadas si existen
     raw_rows = []
     for r in range(header_row + 1, ws_in.max_row + 1):
@@ -4089,6 +4141,25 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
         except Exception as e:
             print(f"Advertencia al leer archivo separado de NC: {e}")
 
+    # 1B. Aprender 100% DINÁMICAMENTE la sede principal de cada Vendedor y Comercial del mes actual
+    # (CERO facturas, órdenes ni vendedores quemados de meses anteriores)
+    from collections import Counter as _Counter
+    _ven_cc_votes = {}
+    _com_cc_votes = {}
+    for rv in raw_rows:
+        cc_v = str(rv[2] or "").strip()
+        if not cc_v or cc_v.lower() in ("none", "nan", "sin asignar"):
+            continue
+        ven_v = str(rv[3] or "").strip().upper()
+        com_v = str(rv[8] or "").strip().upper()
+        if ven_v and ven_v not in ("NONE", "NAN", "CH MOTOS"):
+            _ven_cc_votes.setdefault(ven_v, _Counter())[cc_v] += 1
+        if com_v and com_v not in ("NONE", "NAN", "CH MOTOS"):
+            _com_cc_votes.setdefault(com_v, _Counter())[cc_v] += 1
+
+    vendor_cc_map = {k: cnt.most_common(1)[0][0] for k, cnt in _ven_cc_votes.items() if cnt}
+    comercial_cc_map = {k: cnt.most_common(1)[0][0] for k, cnt in _com_cc_votes.items() if cnt}
+
     # 2. Indexar facturas de venta para cruce exacto de notas crédito
     inv_map = {}
     inv_by_orig = {}
@@ -4096,15 +4167,19 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
         num = str(r_vals[0] or "").strip().upper()
         orig = str(r_vals[6] or "").strip().upper()
         ven = r_vals[3]
+        com_v = r_vals[8]
         cc = r_vals[2]
 
-        if num in cc_fix:
-            cc = cc_fix[num]
-        if (not cc or str(cc).strip().lower() in ['none', '']) and ven and str(ven).strip() in vendor_cc_map:
-            cc = vendor_cc_map[str(ven).strip()]
+        ven_u = str(ven or "").strip().upper()
+        com_u = str(com_v or "").strip().upper()
+        if (not cc or str(cc).strip().lower() in ['none', 'nan', '']):
+            if ven_u and ven_u in vendor_cc_map:
+                cc = vendor_cc_map[ven_u]
+            elif com_u and com_u in comercial_cc_map:
+                cc = comercial_cc_map[com_u]
 
-        v_clean = str(ven).strip() if (ven and str(ven).strip().lower() != 'none') else None
-        cc_clean = str(cc).strip() if (cc and str(cc).strip().lower() != 'none') else None
+        v_clean = str(ven).strip() if (ven and str(ven).strip().lower() not in ('none', 'nan', '')) else None
+        cc_clean = str(cc).strip() if (cc and str(cc).strip().lower() not in ('none', 'nan', '')) else None
 
         if num and not num.startswith(('NC', 'NCC')):
             inv_map[num] = (v_clean, cc_clean)
@@ -4137,6 +4212,164 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
             return float(v_str)
         except (ValueError, TypeError):
             return default
+
+    def _clasificar_fabricantes_con_balance(rows_raw, tb_obj):
+        """
+        Cruza dinámicamente las facturas de AUTECO y AUTOTÉCNICA contra el Balance Odoo
+        (cuentas 42354001 Liquidación Taller, 41800104 Cesantías Repuestos, 41800103 Cesantías Movilidad
+        y 42352001 Administrativos/Convenios) usando suma exacta de subconjuntos por tercero.
+        Elimina la dependencia de números de factura quemados de meses anteriores.
+        """
+        asignacion = {}
+        if not tb_obj or not isinstance(tb_obj, dict) or not tb_obj.get("cuentas"):
+            return asignacion
+
+        cuentas_tb = tb_obj["cuentas"]
+
+        def _es_partner_fab(nombre_p, fab_key):
+            pu = str(nombre_p or "").upper()
+            if fab_key == "AUTOTECNICA":
+                return ("AUTOTECNICA" in pu) or ("AUTOTÉCNICA" in pu)
+            if fab_key == "AUTECO":
+                return ("AUTECO" in pu) and ("AUTOTEC" not in pu) and ("AUTOTÉC" not in pu)
+            return False
+
+        def _neto_partner(cta_cod, fab_key):
+            cta_info = cuentas_tb.get(cta_cod)
+            if not cta_info:
+                return 0.0
+            total_p = 0.0
+            for p_nom, p_dat in (cta_info.get("partners") or {}).items():
+                if _es_partner_fab(p_nom, fab_key):
+                    total_p += float(p_dat.get("net", 0.0) or 0.0)
+            return total_p
+
+        def _num_int_fact(n_str):
+            m_dig = re.search(r"(\d+)$", str(n_str or ""))
+            return int(m_dig.group(1)) if m_dig else 0
+
+        def _buscar_subconjunto(items, objetivo, tol=5.0):
+            if objetivo <= tol or not items:
+                return None
+            # Ordenar de mayor a menor para poda rápida
+            ord_items = sorted(items, key=lambda x: x["base"], reverse=True)
+            n = len(ord_items)
+            sufijos = [0.0] * (n + 1)
+            for i in range(n - 1, -1, -1):
+                sufijos[i] = sufijos[i + 1] + ord_items[i]["base"]
+
+            if sufijos[0] + tol < objetivo:
+                return None
+
+            mejor = [None]  # (score_tuple, list_of_items)
+            nodos = [0]
+            MAX_NODOS = 250000
+
+            def _score(elegidos, suma_val):
+                err = round(abs(suma_val - objetivo), 2)
+                nums_s = sorted(x["num_i"] for x in elegidos if x["num_i"] > 0)
+                gaps = sum(1 for a, b in zip(nums_s, nums_s[1:]) if b - a > 1)
+                span = (nums_s[-1] - nums_s[0]) if len(nums_s) >= 2 else 0
+                fechas_u = len({x["fecha"] for x in elegidos if x["fecha"]})
+                return (err, gaps, fechas_u, span)
+
+            def _dfs(idx, suma_act, elegidos):
+                nodos[0] += 1
+                if nodos[0] > MAX_NODOS:
+                    return
+                if abs(suma_act - objetivo) <= tol and elegidos:
+                    sc = _score(elegidos, suma_act)
+                    if mejor[0] is None or sc < mejor[0][0]:
+                        mejor[0] = (sc, list(elegidos))
+                    if sc[0] == 0.0 and sc[1] == 0 and sc[2] <= 1:
+                        return
+                if idx >= n:
+                    return
+                if suma_act - tol > objetivo:
+                    return
+                if suma_act + sufijos[idx] + tol < objetivo:
+                    return
+                # Rama 1: incluir item
+                val = ord_items[idx]["base"]
+                if suma_act + val <= objetivo + tol:
+                    elegidos.append(ord_items[idx])
+                    _dfs(idx + 1, suma_act + val, elegidos)
+                    elegidos.pop()
+                # Rama 2: omitir item
+                _dfs(idx + 1, suma_act, elegidos)
+
+            _dfs(0, 0.0, [])
+            return mejor[0][1] if mejor[0] is not None else None
+
+        # Agrupar facturas activas de fabricantes
+        facturas_por_fab = {"AUTECO": [], "AUTOTECNICA": []}
+        for rv in rows_raw:
+            num_u = str(rv[0] or "").strip().upper()
+            if not num_u or re.match(r"^(NC|NCC|DNCC)", num_u):
+                continue
+            est_u = str(rv[20] or "").strip().lower()
+            if est_u == "cancelado":
+                continue
+            cli_u = str(rv[1] or "").upper()
+            base_v = _safe_num(rv[11])
+            if base_v <= 0:
+                continue
+            f_str = str(rv[4] or rv[5] or "")[:10]
+            for fk in ("AUTECO", "AUTOTECNICA"):
+                if _es_partner_fab(cli_u, fk):
+                    facturas_por_fab[fk].append({
+                        "num": num_u,
+                        "num_i": _num_int_fact(num_u),
+                        "fecha": f_str,
+                        "base": base_v,
+                    })
+                    break
+
+        for fk in ("AUTECO", "AUTOTECNICA"):
+            disponibles = list(facturas_por_fab[fk])
+            if not disponibles:
+                continue
+            t_taller = _neto_partner("42354001", fk)
+            t_ces_rep = _neto_partner("41800104", fk)
+            t_ces_mov = _neto_partner("41800103", fk)
+            t_admin = _neto_partner("42352001", fk)
+
+            matched_cats = set()
+            plan = [
+                ("LIQUIDACIÓN TALLER", t_taller, 5.0),
+                ("CESANTÍAS REPUESTOS", t_ces_rep, 5.0),
+                ("CESANTÍAS MOVILIDAD", t_ces_mov, 5.0),
+                ("OTROS INGRESOS (CONVENIOS)", t_admin, 5.0),
+            ]
+            for cat_lbl, objetivo, tol_v in plan:
+                if objetivo <= tol_v or not disponibles:
+                    continue
+                sub = _buscar_subconjunto(disponibles, objetivo, tol=tol_v)
+                if sub is None and cat_lbl == "LIQUIDACIÓN TALLER":
+                    sub = _buscar_subconjunto(disponibles, objetivo, tol=50.0)
+                if sub:
+                    matched_cats.add(cat_lbl)
+                    usados = {x["num"] for x in sub}
+                    for n_asig in usados:
+                        asignacion[n_asig] = cat_lbl
+                    disponibles = [x for x in disponibles if x["num"] not in usados]
+
+            # Caso factura dividida entre 41800103 (Movilidad) + 41800104 (Repuestos) en Odoo
+            if disponibles and ("CESANTÍAS MOVILIDAD" not in matched_cats or "CESANTÍAS REPUESTOS" not in matched_cats):
+                t_comb = (
+                    (t_ces_mov if "CESANTÍAS MOVILIDAD" not in matched_cats else 0.0)
+                    + (t_ces_rep if "CESANTÍAS REPUESTOS" not in matched_cats else 0.0)
+                )
+                if t_comb > 5.0:
+                    sub_c = _buscar_subconjunto(disponibles, t_comb, tol=10.0)
+                    if sub_c:
+                        cat_c = "CESANTÍAS MOVILIDAD" if t_ces_mov >= t_ces_rep else "CESANTÍAS REPUESTOS"
+                        for x in sub_c:
+                            asignacion[x["num"]] = cat_c
+
+        return asignacion
+
+    cat_fabricante_por_balance = _clasificar_fabricantes_con_balance(raw_rows, tb_data)
 
     processed_rows = []
     for r_vals in raw_rows:
@@ -4178,14 +4411,18 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
             elif orig and orig.upper() in inv_by_orig:
                 matched_v, matched_cc = inv_by_orig[orig.upper()]
 
-            if not ven or str(ven).strip().lower() in ['none', '']:
+            if not ven or str(ven).strip().lower() in ['none', 'nan', '']:
                 ven = matched_v
-            if not cc or str(cc).strip().lower() in ['none', '']:
+            if not cc or str(cc).strip().lower() in ['none', 'nan', '']:
                 cc = matched_cc
+            if not cc or str(cc).strip().lower() in ['none', 'nan', '']:
+                ven_u_nc = str(ven or "").strip().upper()
+                com_u_nc = str(com or "").strip().upper()
+                if ven_u_nc and ven_u_nc in vendor_cc_map:
+                    cc = vendor_cc_map[ven_u_nc]
+                elif com_u_nc and com_u_nc in comercial_cc_map:
+                    cc = comercial_cc_map[com_u_nc]
 
-            if (not cc or str(cc).strip().lower() in ['none', '']) and ven == "FABIO LEONARDO ABRIL RODRIGUEZ":
-                cc = "Granada Mobility"
-            
             n_nc_cruzadas += 1
             total_nc_cruzadas += tot
         elif is_nd:
@@ -4193,48 +4430,46 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
             orig_fact = m.group(1).upper() if m else None
             ref_fact = orig_fact or ""
         else:
-            if num in cc_fix:
-                cc = cc_fix[num]
-            if num == "FERP5777" or (orig.upper() == "S02927" and (not ven or str(ven).strip().lower() in ['none', ''])):
-                ven = "LILIANA DEL PILAR MENDOZA GUEVARA"
-                cc = "San Jose"
-            if (not cc or str(cc).strip().lower() in ['none', '']) and ven and str(ven).strip() in vendor_cc_map:
-                cc = vendor_cc_map[str(ven).strip()]
+            if not cc or str(cc).strip().lower() in ['none', 'nan', '']:
+                ven_u_f = str(ven or "").strip().upper()
+                com_u_f = str(com or "").strip().upper()
+                if ven_u_f and ven_u_f in vendor_cc_map:
+                    cc = vendor_cc_map[ven_u_f]
+                elif com_u_f and com_u_f in comercial_cc_map:
+                    cc = comercial_cc_map[com_u_f]
 
-        if not ven or str(ven).strip().lower() in ['none', '']:
+        if not ven or str(ven).strip().lower() in ['none', 'nan', '']:
             ven = "SIN ASIGNAR" if est_pago.lower() != "cancelado" else "CANCELADO"
         else:
             ven = str(ven).strip()
 
-        if not cc or str(cc).strip().lower() in ['none', '']:
+        if not cc or str(cc).strip().lower() in ['none', 'nan', '']:
             cc = "SIN ASIGNAR"
         else:
             cc = str(cc).strip()
 
-        # Categorización especial dinámica
+        # Categorización 100% dinámica (cruce exacto con Balance Odoo del mes + reglas generales, CERO facturas fijas)
         v_upper = ven.upper().strip()
         num_upper = str(num).upper().strip()
         cli_upper = str(cli).upper()
         ref_upper = str(ref).upper()
         orig_upper = str(orig).upper()
 
-        taller_nums = [
-            'FEVC1149', 'FEVC1150', 'FEVC1151', 'FEVC1152', 'FEVC1153', 'FEVC1154',
-            'FEVC1219', 'FEVC1220', 'FEVC1221', 'FEVC1222', 'FEVC1223', 'FEVC1224'
-        ]
         is_fabricante = any(k in cli_upper for k in ["AUTECO", "AUTOTECNICA", "AUTOTÉCNICA"])
 
         if is_nc:
             cat_asignada = "NOTA CRÉDITO"
         elif is_nd:
             cat_asignada = "NOTA DÉBITO 4175"
-        elif num_upper in ["FEGM298", "FEGM317"] or "SUPERMOTOS UMA" in cli_upper:
+        elif "SUPERMOTOS UMA" in cli_upper:
             cat_asignada = "ARRIENDO UMA"
-        elif num_upper in taller_nums or orig_upper in ['S03532', 'S03534', 'S03535', 'S03536', 'S03537', 'S03538']:
+        elif num_upper in cat_fabricante_por_balance:
+            cat_asignada = cat_fabricante_por_balance[num_upper]
+        elif is_fabricante and ("TALLER" in ref_upper or "TALLER" in orig_upper or "LIQ" in ref_upper):
             cat_asignada = "LIQUIDACIÓN TALLER"
-        elif is_fabricante and (num_upper == "FEVC1232" or ("REP" in ref_upper and "CES" in ref_upper)):
+        elif is_fabricante and ("REP" in ref_upper and "CES" in ref_upper):
             cat_asignada = "CESANTÍAS REPUESTOS"
-        elif is_fabricante and (base >= 8000000 or num_upper in ["FEVC1157", "FEVC1230", "FEVC1231"] or "CESANT" in ref_upper or "CESANT" in orig_upper):
+        elif is_fabricante and (base >= 8000000 or "CESANT" in ref_upper or "CESANT" in orig_upper):
             cat_asignada = "CESANTÍAS MOVILIDAD"
         elif is_fabricante:
             cat_asignada = "OTROS INGRESOS (CONVENIOS)"

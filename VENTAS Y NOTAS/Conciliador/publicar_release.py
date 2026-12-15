@@ -97,10 +97,11 @@ def build_exe_and_zip(version):
     sys32 = Path("C:/Windows/System32")
     vc_redist = BASE_DIR / "VC_redist.x64.exe"
 
+    py_ver_dll = f"python{sys.version_info.major}{sys.version_info.minor}.dll"
     candidate_dlls = [
         py_dir / "vcruntime140.dll",
         py_dir / "vcruntime140_1.dll",
-        py_dir / "python313.dll",
+        py_dir / py_ver_dll,
         py_dir / "python3.dll",
         sys32 / "msvcp140.dll",
         sys32 / "msvcp140_1.dll",
@@ -118,6 +119,9 @@ def build_exe_and_zip(version):
         "--onefile",
         "--windowed",
         "--noupx",
+        "--exclude-module", "PyQt5",
+        "--exclude-module", "PySide6",
+        "--exclude-module", "PySide2",
     ]
     for d in existing_dlls:
         cmd.append(f"--add-binary={d};.")
