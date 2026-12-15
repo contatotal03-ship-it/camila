@@ -1,5 +1,5 @@
 {
   "version": "1.3.8",
-  "release_notes": "Version 1.3.8: Soporte completo grupo 4275* (Debito - Credito restando en Otros Ingresos), correccion lectura terceros formato Balance Nov 2026 (Arriendo UMA, Liquidacion Taller, Transporte) y nueva fila KPI Ingresos Reales 4135 vs Costo Grupo 61 en Dashboard Gerencial.",
+  "release_notes": "Version 1.3.8: Soporte completo grupo 4275* (Debito - Credito restando en Otros Ingresos), correccion lectura terceros formato Balance Nov 2026 (Arriendo UMA, Liquidacion Taller, Transporte), nueva fila KPI Ingresos Reales 4135 vs Costo Grupo 61 en Dashboard Gerencial y correccion definitiva del auto-updater (sin error 401).",
   "download_url": "https://github.com/contatotal03-ship-it/camila/releases/latest/download/Conciliador_DIAN_vs_Sistema.exe"
 }

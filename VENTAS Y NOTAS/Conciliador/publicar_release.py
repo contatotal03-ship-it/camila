@@ -295,6 +295,7 @@ def sync_git_and_version(version, notes):
         "VENTAS Y NOTAS/Conciliador/version.json",
         "VENTAS Y NOTAS/Conciliador/core",
         "VENTAS Y NOTAS/Conciliador/ui",
+        "VENTAS Y NOTAS/Conciliador/auto_updater.py",
         "VENTAS Y NOTAS/Conciliador/publicar_release.py"
     ], cwd=str(repo_root), check=True)
     subprocess.run(["git", "commit", "-m", f"Release v{version} - {notes.splitlines()[0] if notes else 'Actualizacion'}"], cwd=str(repo_root))

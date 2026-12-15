@@ -57,7 +57,7 @@ from PyQt6.QtGui import QFont, QIcon
 
 APP_NAME = "Conciliador_DIAN_vs_Sistema"
 GITHUB_REPO = "contatotal03-ship-it/camila"
-_AUTH_TOKEN = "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"
+_AUTH_TOKEN = ""
 DEFAULT_VERSION = "1.1.0"
 
 def _get_headers(accept="application/vnd.github+json"):
@@ -142,29 +142,53 @@ def get_remote_version_info():
                             break
 
                 if target_asset:
+                    dl_url = target_asset.get("browser_download_url") or target_asset.get("url")
                     return {
                         "version": tag,
                         "release_notes": body,
-                        "download_url": target_asset.get("url"),
+                        "download_url": dl_url,
                         "asset_name": target_asset.get("name", "Conciliador_DIAN_vs_Sistema.exe"),
                         "size": target_asset.get("size", 0),
-                        "is_api_asset": True
+                        "is_api_asset": ("api.github.com" in str(dl_url))
                     }
     except Exception:
         pass
 
-    # 2. Fallback: Consultar version.json
+    # 2. Fallback sin límite de API: Consultar version.json directo desde Raw GitHub
     try:
-        contents_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/VENTAS%20Y%20NOTAS/Conciliador/version.json"
-        req = urllib.request.Request(contents_url, headers=_get_headers(accept="application/vnd.github.raw"))
+        raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/VENTAS%20Y%20NOTAS/Conciliador/version.json?t={int(time.time())}"
+        req = urllib.request.Request(raw_url, headers={"User-Agent": "Camila-AutoUpdater", "Cache-Control": "no-cache"})
         with _urlopen_safe(req, timeout=12) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8"))
+                ver = str(data.get("version", "")).lstrip("v")
+                dl_url = data.get("download_url") or f"https://github.com/{GITHUB_REPO}/releases/download/v{ver}/Conciliador_DIAN_v{ver}.zip"
+                asset_name = f"Conciliador_DIAN_v{ver}.zip" if dl_url.lower().endswith(".zip") else "Conciliador_DIAN_vs_Sistema.exe"
                 return {
-                    "version": data.get("version", ""),
+                    "version": ver,
                     "release_notes": data.get("release_notes", "Actualización del sistema."),
-                    "download_url": data.get("download_url", ""),
-                    "asset_name": "Conciliador_DIAN_vs_Sistema.exe",
+                    "download_url": dl_url,
+                    "asset_name": asset_name,
+                    "size": 0,
+                    "is_api_asset": False
+                }
+    except Exception:
+        pass
+
+    # 3. Fallback redirección web directa
+    try:
+        web_url = f"https://github.com/{GITHUB_REPO}/releases/latest"
+        req = urllib.request.Request(web_url, headers={"User-Agent": "Mozilla/5.0"})
+        with _urlopen_safe(req, timeout=12) as resp:
+            final_url = resp.geturl()
+        if "/releases/tag/" in final_url:
+            tag = final_url.rstrip("/").split("/releases/tag/")[-1].lstrip("v")
+            if tag and any(ch.isdigit() for ch in tag):
+                return {
+                    "version": tag,
+                    "release_notes": f"Nueva versión v{tag} disponible.",
+                    "download_url": f"https://github.com/{GITHUB_REPO}/releases/download/v{tag}/Conciliador_DIAN_v{tag}.zip",
+                    "asset_name": f"Conciliador_DIAN_v{tag}.zip",
                     "size": 0,
                     "is_api_asset": False
                 }
