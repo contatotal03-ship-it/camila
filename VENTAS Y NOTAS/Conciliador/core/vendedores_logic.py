@@ -11,8 +11,29 @@ import json
 
 CONFIG_VENDEDORES_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "vendedores_config.json")
 
+REGLAS_BALANCE_OPCIONES = [
+    ("AUTO", "Auto (Lógica Original)"),
+    ("OTROS_INGRESOS", "Otros Ingresos (+)"),
+    ("OTROS_INGRESOS_RESTA", "Otros Ingresos (-)"),
+    ("INGRESOS_OP", "Ingresos Operacionales (41)"),
+    ("DEVOLUCIONES_4175", "Devoluciones Ventas (-)"),
+    ("COSTO_61", "Costo de Ventas (61)"),
+    ("GASTOS_51", "Gastos Admin (51)"),
+    ("GASTOS_52", "Gastos Ventas (52)"),
+    ("GASTOS_53", "Gastos No Op / Fin. (53)"),
+    ("EXCLUIR", "🚫 Excluir del cálculo"),
+]
+
+REGLAS_BALANCE_LABELS = dict(REGLAS_BALANCE_OPCIONES)
+
+CUENTAS_OTROS_INGRESOS_DEFAULT = {
+    "41800103", "41800104", "42253001", "42100501", "42352001",
+    "42354001", "42104001", "42958101", "42955301", "42950501"
+}
+
+
 def cargar_config_vendedores():
-    """Carga la configuración de vendedores especiales (Repuestos y Jaime) y cuentas excluidas de gastos desde JSON."""
+    """Carga la configuración de vendedores especiales (Repuestos y Jaime), cuentas excluidas de gastos y reglas de cuentas del Balance desde JSON."""
     defaults = {
         "vendedores_repuestos": [
             "MAILYN YORGELY CONTRERAS CARDENAS",
@@ -23,42 +44,63 @@ def cargar_config_vendedores():
         ],
         "cuentas_excluidas_gastos": [
             "53152001"
-        ]
+        ],
+        "reglas_cuentas_balance": {}
     }
     if os.path.exists(CONFIG_VENDEDORES_FILE):
         try:
             with open(CONFIG_VENDEDORES_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+                reglas_raw = data.get("reglas_cuentas_balance", {})
+                if not isinstance(reglas_raw, dict):
+                    reglas_raw = {}
+                reglas_clean = {
+                    str(k).strip(): str(v).strip().upper()
+                    for k, v in reglas_raw.items()
+                    if str(k).strip() and str(v).strip().upper() in REGLAS_BALANCE_LABELS and str(v).strip().upper() != "AUTO"
+                }
                 return {
                     "vendedores_repuestos": data.get("vendedores_repuestos", defaults["vendedores_repuestos"]),
                     "vendedores_vehiculos_jaime": data.get("vendedores_vehiculos_jaime", defaults["vendedores_vehiculos_jaime"]),
-                    "cuentas_excluidas_gastos": data.get("cuentas_excluidas_gastos", defaults["cuentas_excluidas_gastos"])
+                    "cuentas_excluidas_gastos": data.get("cuentas_excluidas_gastos", defaults["cuentas_excluidas_gastos"]),
+                    "reglas_cuentas_balance": reglas_clean
                 }
         except Exception:
             pass
     return defaults
 
+
 def guardar_config_vendedores(cfg):
-    """Guarda la configuración de vendedores especiales en JSON."""
+    """Guarda la configuración de vendedores especiales y reglas de cuentas en JSON preservando claves existentes."""
     try:
+        actual = cargar_config_vendedores()
+        merged = dict(actual)
+        if "vendedores_repuestos" in cfg:
+            merged["vendedores_repuestos"] = cfg["vendedores_repuestos"]
+        if "vendedores_vehiculos_jaime" in cfg:
+            merged["vendedores_vehiculos_jaime"] = cfg["vendedores_vehiculos_jaime"]
+        if "cuentas_excluidas_gastos" in cfg:
+            merged["cuentas_excluidas_gastos"] = [
+                str(x).strip() for x in cfg["cuentas_excluidas_gastos"] if str(x).strip()
+            ]
+        if "reglas_cuentas_balance" in cfg and isinstance(cfg["reglas_cuentas_balance"], dict):
+            merged["reglas_cuentas_balance"] = {
+                str(k).strip(): str(v).strip().upper()
+                for k, v in cfg["reglas_cuentas_balance"].items()
+                if str(k).strip() and str(v).strip().upper() in REGLAS_BALANCE_LABELS and str(v).strip().upper() != "AUTO"
+            }
         with open(CONFIG_VENDEDORES_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=4, ensure_ascii=False)
+            json.dump(merged, f, indent=4, ensure_ascii=False)
         return True
     except Exception as e:
         print(f"Error al guardar vendedores_config.json: {e}")
         return False
 
 
-def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
+def extraer_cuentas_raw_trial_balance(ruta_tb):
     """
-    Lee de forma inteligente un Trial Balance / Balance de Comprobación de Odoo en Excel,
-    independientemente del nombre del archivo o nombre de la hoja.
-    Extrae automáticamente:
-      - Cuentas PUC de Otros Ingresos (4180, 4210, 4225, 4235, 4295)
-      - Devoluciones de Otros Ingresos (grupo 4275*, ej. 42750102 / 42759501: Débito - Crédito, restando del total)
-      - Liquidación de Taller (Auteco + Autotécnica bajo 42354001)
-      - Arriendo UMA (Supermotos UMA bajo 42354001)
-      - Devoluciones en ventas (cuentas 4175)
+    Lee únicamente las cuentas y terceros del Trial Balance de Odoo desde Excel
+    (pensado para parsear el archivo una sola vez y permitir recálculos instantáneos en Vista Previa).
     """
     import openpyxl
     wb = openpyxl.load_workbook(ruta_tb, data_only=True)
@@ -126,15 +168,12 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
                     "partners": {}
                 }
             elif c_name.startswith("Total "):
-                # Fila de total de la cuenta (formato Odoo con código repetido en col A):
-                # actualizar totales de la cuenta preservando los partners ya capturados.
                 current_account = code_str
                 cuentas[code_str]["debit"] = deb
                 cuentas[code_str]["credit"] = cred
                 cuentas[code_str]["net"] = cred - deb
                 cuentas[code_str]["saldo_fin"] = s_fin
             elif c_name:
-                # Fila de tercero/partner con código de cuenta repetido en col A (ej. Nov 2026)
                 current_account = code_str
                 prev_p = cuentas[code_str]["partners"].get(c_name)
                 if prev_p is None:
@@ -167,6 +206,47 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
                 prev_p["net"] += (cred - deb)
                 prev_p["saldo_fin"] += s_fin
 
+    wb.close()
+    return cuentas
+
+
+def _construir_resumen_balance_desde_cuentas(cuentas, client_to_cc=None, reglas_override=None, cuentas_excluidas_gastos=None):
+    """
+    Aplica la lógica contable de Balance Odoo (100% idéntica a la original cuando no hay reglas manuales)
+    respetando dinámicamente las reglas configurables del usuario (`reglas_cuentas_balance` y `cuentas_excluidas_gastos`).
+    """
+    cfg = cargar_config_vendedores()
+    if reglas_override is None:
+        reglas = dict(cfg.get("reglas_cuentas_balance", {}))
+    else:
+        reglas = {
+            str(k).strip(): str(v).strip().upper()
+            for k, v in reglas_override.items()
+            if str(k).strip() and str(v).strip().upper() in REGLAS_BALANCE_LABELS and str(v).strip().upper() != "AUTO"
+        }
+
+    if cuentas_excluidas_gastos is None:
+        excl_gastos = [str(x).strip() for x in cfg.get("cuentas_excluidas_gastos", ["53152001"]) if str(x).strip()]
+    else:
+        excl_gastos = [str(x).strip() for x in cuentas_excluidas_gastos if str(x).strip()]
+
+    def _rule_of(code):
+        return reglas.get(str(code).strip(), "AUTO")
+
+    def _is_gasto_excluido(code):
+        c_clean = str(code).strip()
+        if c_clean == "53052001":
+            return False
+        r = _rule_of(c_clean)
+        if r == "EXCLUIR":
+            return True
+        if r in ("GASTOS_51", "GASTOS_52", "GASTOS_53"):
+            return False
+        for ex in excl_gastos:
+            if ex and (c_clean == ex or c_clean.startswith(ex)):
+                return True
+        return False
+
     def get_cred(code):
         return cuentas.get(code, {}).get("credit", 0.0)
 
@@ -177,34 +257,41 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
         c = cuentas.get(code, {})
         return c.get("credit", 0.0) - c.get("debit", 0.0)
 
-    cesantias_mov_deb = get_deb("41800103")
-    cesantias_mov_cred = get_cred("41800103")
-    cesantias_mov = get_net("41800103")
+    def _in_otros_auto(code):
+        r = _rule_of(code)
+        return r in ("AUTO", "OTROS_INGRESOS")
 
-    cesantias_rep_deb = get_deb("41800104")
-    cesantias_rep_cred = get_cred("41800104")
-    cesantias_rep = get_net("41800104")
+    ces_mov_ok = _in_otros_auto("41800103")
+    ces_rep_ok = _in_otros_auto("41800104")
+    cesantias_mov_deb = get_deb("41800103") if ces_mov_ok else 0.0
+    cesantias_mov_cred = get_cred("41800103") if ces_mov_ok else 0.0
+    cesantias_mov = get_net("41800103") if ces_mov_ok else 0.0
+
+    cesantias_rep_deb = get_deb("41800104") if ces_rep_ok else 0.0
+    cesantias_rep_cred = get_cred("41800104") if ces_rep_ok else 0.0
+    cesantias_rep = get_net("41800104") if ces_rep_ok else 0.0
 
     total_cesantias = cesantias_mov + cesantias_rep
 
-    comisiones_deb = get_deb("42253001")
-    comisiones_cred = get_cred("42253001")
-    comisiones = get_net("42253001")
+    comisiones_deb = get_deb("42253001") if _in_otros_auto("42253001") else 0.0
+    comisiones_cred = get_cred("42253001") if _in_otros_auto("42253001") else 0.0
+    comisiones = get_net("42253001") if _in_otros_auto("42253001") else 0.0
 
-    intereses_deb = get_deb("42100501")
-    intereses_cred = get_cred("42100501")
-    intereses = get_net("42100501")
+    intereses_deb = get_deb("42100501") if _in_otros_auto("42100501") else 0.0
+    intereses_cred = get_cred("42100501") if _in_otros_auto("42100501") else 0.0
+    intereses = get_net("42100501") if _in_otros_auto("42100501") else 0.0
 
-    netforms_deb = get_deb("42352001")
-    netforms_cred = get_cred("42352001")
-    netforms = get_net("42352001")
+    netforms_deb = get_deb("42352001") if _in_otros_auto("42352001") else 0.0
+    netforms_cred = get_cred("42352001") if _in_otros_auto("42352001") else 0.0
+    netforms = get_net("42352001") if _in_otros_auto("42352001") else 0.0
 
     arriendo_uma = 0.0
     arriendo_uma_deb = 0.0
     arriendo_uma_cred = 0.0
     liq_auteco = 0.0
     liq_autotecnica = 0.0
-    if "42354001" in cuentas:
+    rule_42354001 = _rule_of("42354001")
+    if "42354001" in cuentas and rule_42354001 != "EXCLUIR":
         parts = cuentas["42354001"]["partners"]
         for p_name, p_data in parts.items():
             p_up = p_name.upper()
@@ -217,37 +304,78 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
             elif "AUTOTECNICA" in p_up or "AUTOTÉCNICA" in p_up:
                 liq_autotecnica += p_data["net"]
 
-    descuentos_deb = get_deb("42104001")
-    descuentos_cred = get_cred("42104001")
-    descuentos = get_net("42104001")
+    descuentos_deb = get_deb("42104001") if _in_otros_auto("42104001") else 0.0
+    descuentos_cred = get_cred("42104001") if _in_otros_auto("42104001") else 0.0
+    descuentos = get_net("42104001") if _in_otros_auto("42104001") else 0.0
 
-    ajuste_peso_deb = get_deb("42958101")
-    ajuste_peso_cred = get_cred("42958101")
-    ajuste_peso = get_net("42958101")
+    ajuste_peso_deb = get_deb("42958101") if _in_otros_auto("42958101") else 0.0
+    ajuste_peso_cred = get_cred("42958101") if _in_otros_auto("42958101") else 0.0
+    ajuste_peso = get_net("42958101") if _in_otros_auto("42958101") else 0.0
 
-    sobrantes_caja_deb = get_deb("42955301")
-    sobrantes_caja_cred = get_cred("42955301")
-    sobrantes_caja = get_net("42955301")
+    sobrantes_caja_deb = get_deb("42955301") if _in_otros_auto("42955301") else 0.0
+    sobrantes_caja_cred = get_cred("42955301") if _in_otros_auto("42955301") else 0.0
+    sobrantes_caja = get_net("42955301") if _in_otros_auto("42955301") else 0.0
 
-    aprovechamientos_deb = get_deb("42950501")
-    aprovechamientos_cred = get_cred("42950501")
-    aprovechamientos = get_net("42950501")
+    aprovechamientos_deb = get_deb("42950501") if _in_otros_auto("42950501") else 0.0
+    aprovechamientos_cred = get_cred("42950501") if _in_otros_auto("42950501") else 0.0
+    aprovechamientos = get_net("42950501") if _in_otros_auto("42950501") else 0.0
 
-    otros_ingresos = [
-        {"concepto": "Cesantías de movilidad y repuestos", "cuentas": "41800103 y 41800104", "debito": cesantias_mov_deb + cesantias_rep_deb, "credito": cesantias_mov_cred + cesantias_rep_cred, "valor": total_cesantias, "detalle": f"Movilidad: ${cesantias_mov:,.2f} + Repuestos: ${cesantias_rep:,.2f}"},
-        {"concepto": "Comisiones", "cuentas": "42253001", "debito": comisiones_deb, "credito": comisiones_cred, "valor": comisiones, "detalle": "Por ingresos para terceros (Crédito - Débito)"},
-        {"concepto": "Intereses de financiación", "cuentas": "42100501", "debito": intereses_deb, "credito": intereses_cred, "valor": intereses, "detalle": "Rendimientos e intereses financieros (Crédito - Débito)"},
-        {"concepto": "Netforms", "cuentas": "42352001", "debito": netforms_deb, "credito": netforms_cred, "valor": netforms, "detalle": "Servicios administrativos (Crédito - Débito)"},
-        {"concepto": "Arriendo UMA", "cuentas": "42354001 (Supermotos UMA)", "debito": arriendo_uma_deb, "credito": arriendo_uma_cred, "valor": arriendo_uma, "detalle": "Partner Supermotos UMA SAS Zomac (Crédito - Débito)"},
-        {"concepto": "Descuentos Comerciales", "cuentas": "42104001", "debito": descuentos_deb, "credito": descuentos_cred, "valor": descuentos, "detalle": "Descuentos comerciales condicionados"},
-        {"concepto": "Ajuste al peso", "cuentas": "42958101", "debito": ajuste_peso_deb, "credito": ajuste_peso_cred, "valor": ajuste_peso, "detalle": "Ajuste por redondeo al peso (Crédito - Débito)"},
-        {"concepto": "Sobrantes caja", "cuentas": "42955301", "debito": sobrantes_caja_deb, "credito": sobrantes_caja_cred, "valor": sobrantes_caja, "detalle": "Sobrantes de caja en sedes"},
-    ]
-    if aprovechamientos != 0 or aprovechamientos_cred != 0 or aprovechamientos_deb != 0:
+    otros_ingresos = []
+    cuentas_ya_en_otros = set()
+
+    if ces_mov_ok or ces_rep_ok:
+        cta_ces_lbl = "41800103 y 41800104" if (ces_mov_ok and ces_rep_ok) else ("41800103" if ces_mov_ok else "41800104")
+        otros_ingresos.append({"concepto": "Cesantías de movilidad y repuestos", "cuentas": cta_ces_lbl, "debito": cesantias_mov_deb + cesantias_rep_deb, "credito": cesantias_mov_cred + cesantias_rep_cred, "valor": total_cesantias, "detalle": f"Movilidad: ${cesantias_mov:,.2f} + Repuestos: ${cesantias_rep:,.2f}"})
+        if ces_mov_ok: cuentas_ya_en_otros.add("41800103")
+        if ces_rep_ok: cuentas_ya_en_otros.add("41800104")
+
+    if _in_otros_auto("42253001"):
+        otros_ingresos.append({"concepto": "Comisiones", "cuentas": "42253001", "debito": comisiones_deb, "credito": comisiones_cred, "valor": comisiones, "detalle": "Por ingresos para terceros (Crédito - Débito)"})
+        cuentas_ya_en_otros.add("42253001")
+
+    if _in_otros_auto("42100501"):
+        otros_ingresos.append({"concepto": "Intereses de financiación", "cuentas": "42100501", "debito": intereses_deb, "credito": intereses_cred, "valor": intereses, "detalle": "Rendimientos e intereses financieros (Crédito - Débito)"})
+        cuentas_ya_en_otros.add("42100501")
+
+    if _in_otros_auto("42352001"):
+        otros_ingresos.append({"concepto": "Netforms", "cuentas": "42352001", "debito": netforms_deb, "credito": netforms_cred, "valor": netforms, "detalle": "Servicios administrativos (Crédito - Débito)"})
+        cuentas_ya_en_otros.add("42352001")
+
+    if rule_42354001 == "AUTO":
+        otros_ingresos.append({"concepto": "Arriendo UMA", "cuentas": "42354001 (Supermotos UMA)", "debito": arriendo_uma_deb, "credito": arriendo_uma_cred, "valor": arriendo_uma, "detalle": "Partner Supermotos UMA SAS Zomac (Crédito - Débito)"})
+        cuentas_ya_en_otros.add("42354001")
+    elif rule_42354001 == "OTROS_INGRESOS":
+        full_deb = get_deb("42354001")
+        full_cred = get_cred("42354001")
+        full_net = get_net("42354001")
+        otros_ingresos.append({
+            "concepto": "Taller de Vehículos + Arriendo UMA (42354001 Completa)",
+            "cuentas": "42354001 (Completa)",
+            "debito": full_deb,
+            "credito": full_cred,
+            "valor": full_net,
+            "detalle": f"100% Cta 42354001 (UMA: ${arriendo_uma:,.2f} + Auteco: ${liq_auteco:,.2f} + Autotécnica: ${liq_autotecnica:,.2f})"
+        })
+        cuentas_ya_en_otros.add("42354001")
+
+    if _in_otros_auto("42104001"):
+        otros_ingresos.append({"concepto": "Descuentos Comerciales", "cuentas": "42104001", "debito": descuentos_deb, "credito": descuentos_cred, "valor": descuentos, "detalle": "Descuentos comerciales condicionados"})
+        cuentas_ya_en_otros.add("42104001")
+
+    if _in_otros_auto("42958101"):
+        otros_ingresos.append({"concepto": "Ajuste al peso", "cuentas": "42958101", "debito": ajuste_peso_deb, "credito": ajuste_peso_cred, "valor": ajuste_peso, "detalle": "Ajuste por redondeo al peso (Crédito - Débito)"})
+        cuentas_ya_en_otros.add("42958101")
+
+    if _in_otros_auto("42955301"):
+        otros_ingresos.append({"concepto": "Sobrantes caja", "cuentas": "42955301", "debito": sobrantes_caja_deb, "credito": sobrantes_caja_cred, "valor": sobrantes_caja, "detalle": "Sobrantes de caja en sedes"})
+        cuentas_ya_en_otros.add("42955301")
+
+    if _in_otros_auto("42950501") and (aprovechamientos != 0 or aprovechamientos_cred != 0 or aprovechamientos_deb != 0):
         otros_ingresos.append({"concepto": "Aprovechamientos", "cuentas": "42950501", "debito": aprovechamientos_deb, "credito": aprovechamientos_cred, "valor": aprovechamientos, "detalle": "Aprovechamientos extraordinarios (Crédito - Débito)"})
+        cuentas_ya_en_otros.add("42950501")
 
-    # Devoluciones en Otros Ingresos (Grupo 4275*, ej. 42750102 / 42759501):
-    # Naturaleza débito -> Débito menos Crédito, restando del Total Otros Ingresos.
+    # Devoluciones en Otros Ingresos (Grupo 4275*, incluyendo 42750102 separada individualmente):
+    # Cálculo dinámico: Crédito menos Débito (= cred - deb). Si hay débito mayor a crédito, resta automáticamente del total.
     c_4275_keys = [k for k in cuentas.keys() if k.startswith("4275")]
     leaf_4275 = []
     for k in c_4275_keys:
@@ -259,41 +387,87 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
     dev_4275_cred = 0.0
     dev_4275_cuentas = []
     for k in sorted(leaf_4275):
+        r_k = _rule_of(k)
+        if r_k not in ("AUTO", "OTROS_INGRESOS", "OTROS_INGRESOS_RESTA"):
+            continue
         v_4275 = cuentas[k]
         deb_k = float(v_4275.get("debit", 0.0))
         cred_k = float(v_4275.get("credit", 0.0))
         if deb_k != 0.0 or cred_k != 0.0:
+            net_cred_menos_deb = cred_k - deb_k
             net_deb_menos_cred = deb_k - cred_k
             nm_k = str(v_4275.get("name", "")).strip()
-            concepto_k = f"(-) Devolución Otros Ingresos ({nm_k})" if nm_k else f"(-) Devolución Otros Ingresos ({k})"
+            concepto_k = f"Devolución Otros Ingresos — {nm_k}" if nm_k else f"Devolución Otros Ingresos ({k})"
             otros_ingresos.append({
                 "concepto": concepto_k,
                 "cuentas": k,
                 "debito": deb_k,
                 "credito": cred_k,
-                "valor": -net_deb_menos_cred,
+                "valor": net_cred_menos_deb,
                 "naturaleza_debito": True,
                 "debito_menos_credito": net_deb_menos_cred,
-                "detalle": f"Devolución Cta {k}: Débito - Crédito = ${net_deb_menos_cred:,.2f} (resta del Total Otros Ingresos)"
+                "credito_menos_debito": net_cred_menos_deb,
+                "detalle": f"Cta {k} separada (Crédito - Débito = ${net_cred_menos_deb:,.2f})"
             })
+            cuentas_ya_en_otros.add(k)
             dev_4275_deb += deb_k
             dev_4275_cred += cred_k
-            dev_4275_cuentas.append({"cuenta": k, "nombre": nm_k, "debito": deb_k, "credito": cred_k, "valor_dev": net_deb_menos_cred})
+            dev_4275_cuentas.append({"cuenta": k, "nombre": nm_k, "debito": deb_k, "credito": cred_k, "valor_dev": net_deb_menos_cred, "valor_cred_menos_deb": net_cred_menos_deb})
+
+    # Cuentas agregadas manualmente a Otros Ingresos (+) o (-)
+    for k_reg, r_val in sorted(reglas.items()):
+        if k_reg in cuentas_ya_en_otros or k_reg not in cuentas:
+            continue
+        v_m = cuentas[k_reg]
+        deb_m = float(v_m.get("debit", 0.0))
+        cred_m = float(v_m.get("credit", 0.0))
+        nm_m = str(v_m.get("name", "")).strip() or f"Cuenta {k_reg}"
+        if r_val == "OTROS_INGRESOS":
+            otros_ingresos.append({
+                "concepto": nm_m,
+                "cuentas": f"{k_reg} (Manual)",
+                "debito": deb_m,
+                "credito": cred_m,
+                "valor": cred_m - deb_m,
+                "detalle": f"Incluida manualmente en Otros Ingresos (Cta {k_reg}: Crédito - Débito)"
+            })
+            cuentas_ya_en_otros.add(k_reg)
+        elif r_val == "OTROS_INGRESOS_RESTA":
+            net_dmc = deb_m - cred_m
+            otros_ingresos.append({
+                "concepto": f"(-) {nm_m}",
+                "cuentas": f"{k_reg} (Manual)",
+                "debito": deb_m,
+                "credito": cred_m,
+                "valor": -net_dmc,
+                "naturaleza_debito": True,
+                "debito_menos_credito": net_dmc,
+                "detalle": f"Resta manual en Otros Ingresos (Cta {k_reg}: Débito - Crédito)"
+            })
+            cuentas_ya_en_otros.add(k_reg)
+            dev_4275_deb += deb_m
+            dev_4275_cred += cred_m
 
     dev_4275_net = dev_4275_deb - dev_4275_cred
 
     total_otros_ingresos = sum(item["valor"] for item in otros_ingresos)
     liq_taller_total = liq_auteco + liq_autotecnica
-    dev_4175_deb = sum(v.get("debit", 0.0) for k, v in cuentas.items() if k.startswith("4175"))
-    dev_4175_cred = sum(v.get("credit", 0.0) for k, v in cuentas.items() if k.startswith("4175"))
+
+    # Devoluciones en ventas (4175* + reglas manuales DEVOLUCIONES_4175)
+    dev_4175_keys = [
+        k for k in cuentas.keys()
+        if (k.startswith("4175") and _rule_of(k) in ("AUTO", "DEVOLUCIONES_4175"))
+        or (not k.startswith("4175") and _rule_of(k) == "DEVOLUCIONES_4175")
+    ]
+    dev_4175_deb = sum(cuentas[k].get("debit", 0.0) for k in dev_4175_keys)
+    dev_4175_cred = sum(cuentas[k].get("credit", 0.0) for k in dev_4175_keys)
     dev_4175_net = dev_4175_deb - dev_4175_cred
-    dev_4175 = dev_4175_deb
 
     # Extracción y conciliación analítica de Transporte / Fletes (Cuenta 4145) por Sede
     transporte_sede = {}
     total_transporte = 0.0
     c_4145_code = "41450501" if "41450501" in cuentas else ("414505" if "414505" in cuentas else ("4145" if "4145" in cuentas else None))
-    if c_4145_code and c_4145_code in cuentas:
+    if c_4145_code and c_4145_code in cuentas and _rule_of(c_4145_code) != "EXCLUIR":
         c_4145 = cuentas[c_4145_code]
         total_transporte = c_4145.get("net", 0.0)
         for p_nom, p_info in c_4145.get("partners", {}).items():
@@ -306,15 +480,18 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
                     s_matched = client_to_cc.get(p_nom.upper().strip(), "Villavicencio")
                 transporte_sede[s_matched] = transporte_sede.get(s_matched, 0.0) + net
 
-    # Extracción y consolidación analítica del Costo de Ventas (Clase 61)
+    # Extracción y consolidación analítica del Costo de Ventas (Clase 61 + reglas manuales COSTO_61)
     costos_cuentas = []
     c_61_keys = [k for k in cuentas.keys() if k.startswith("61")]
-    # Filtrar solo cuentas auxiliares/hojas (evitar duplicar cuentas padre si existen)
     leaf_61 = []
     for k in c_61_keys:
         is_parent = any(other != k and other.startswith(k) for other in c_61_keys)
         if not is_parent or len(k) >= 8:
-            leaf_61.append(k)
+            if _rule_of(k) in ("AUTO", "COSTO_61"):
+                leaf_61.append(k)
+    for k_reg, r_val in reglas.items():
+        if r_val == "COSTO_61" and k_reg in cuentas and k_reg not in leaf_61:
+            leaf_61.append(k_reg)
 
     costo_61_deb = 0.0
     costo_61_cred = 0.0
@@ -331,12 +508,111 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
                 "debito": deb,
                 "credito": cred,
                 "costo_neto": net,
-                "detalle": "Costo Vehículos" if "VEHICULOS" in nm.upper() else ("Aceites y Lubricantes" if "ACEITE" in nm.upper() else "Repuestos")
+                "detalle": "Costo Vehículos" if "VEHICULOS" in nm.upper() else ("Aceites y Lubricantes" if "ACEITE" in nm.upper() else ("Manual Costo 61" if _rule_of(k) == "COSTO_61" and not k.startswith("61") else "Repuestos"))
             })
             costo_61_deb += deb
             costo_61_cred += cred
 
     costo_total_61 = costo_61_deb - costo_61_cred
+
+    # Resumen P&G completo respetando reglas configurables y exclusiones de gastos
+    all_keys = list(cuentas.keys())
+    def _is_leaf(k):
+        is_parent = any(other != k and other.startswith(k) for other in all_keys)
+        return (not is_parent) or len(k) >= 8
+
+    rows_41, rows_51, rows_52, rows_53 = [], [], [], []
+    ing_41_bruto = 0.0
+    gastos_51 = 0.0
+    gastos_52 = 0.0
+    gastos_53 = 0.0
+    otros_ing_balance_all = 0.0
+
+    for k in sorted(all_keys):
+        if not _is_leaf(k):
+            continue
+        v = cuentas[k]
+        deb = float(v.get("debit", 0.0))
+        cred = float(v.get("credit", 0.0))
+        if deb == 0.0 and cred == 0.0:
+            continue
+        r_k = _rule_of(k)
+        if r_k == "EXCLUIR":
+            continue
+        nm = str(v.get("name", "")).strip()
+        s_fin = float(v.get("saldo_fin", 0.0))
+
+        # Determinar rubro P&G efectivo
+        if r_k == "INGRESOS_OP":
+            net = cred - deb
+            rows_41.append((k, nm, deb, cred, net, s_fin))
+            ing_41_bruto += net
+        elif r_k == "GASTOS_51":
+            net = deb - cred
+            rows_51.append((k, nm, deb, cred, net, s_fin))
+            gastos_51 += net
+        elif r_k == "GASTOS_52":
+            net = deb - cred
+            rows_52.append((k, nm, deb, cred, net, s_fin))
+            gastos_52 += net
+        elif r_k == "GASTOS_53":
+            net = deb - cred
+            rows_53.append((k, nm, deb, cred, net, s_fin))
+            gastos_53 += net
+        elif r_k in ("OTROS_INGRESOS", "OTROS_INGRESOS_RESTA", "DEVOLUCIONES_4175", "COSTO_61"):
+            if r_k == "OTROS_INGRESOS":
+                otros_ing_balance_all += (cred - deb)
+            elif r_k == "OTROS_INGRESOS_RESTA":
+                otros_ing_balance_all -= (deb - cred)
+        else:
+            # AUTO: comportamiento original
+            if k.startswith("41") and not k.startswith("4175") and not k.startswith("4180"):
+                net = cred - deb
+                rows_41.append((k, nm, deb, cred, net, s_fin))
+                ing_41_bruto += net
+            elif k.startswith("42") or k.startswith("4180"):
+                otros_ing_balance_all += (cred - deb)
+            elif k.startswith("51") and not _is_gasto_excluido(k):
+                net = deb - cred
+                rows_51.append((k, nm, deb, cred, net, s_fin))
+                gastos_51 += net
+            elif k.startswith("52") and not _is_gasto_excluido(k):
+                net = deb - cred
+                rows_52.append((k, nm, deb, cred, net, s_fin))
+                gastos_52 += net
+            elif k.startswith("53") and not _is_gasto_excluido(k):
+                net = deb - cred
+                rows_53.append((k, nm, deb, cred, net, s_fin))
+                gastos_53 += net
+
+    ing_op_netos = ing_41_bruto - dev_4175_net
+    utilidad_bruta = ing_op_netos - costo_total_61
+    utilidad_operacional = utilidad_bruta - gastos_51 - gastos_52
+    # En modo solo balance/P&G: si el usuario configuró reglas manuales en 42/4180, usar el total auditado/configurado
+    otros_ing_para_pyg = total_otros_ingresos if reglas else otros_ing_balance_all
+    utilidad_neta = utilidad_operacional + otros_ing_para_pyg - gastos_53
+
+    pyg_resumen = {
+        "ing_41_bruto": ing_41_bruto,
+        "rows_41": rows_41,
+        "dev_4175_net": dev_4175_net,
+        "ing_op_netos": ing_op_netos,
+        "costo_61": costo_total_61,
+        "utilidad_bruta": utilidad_bruta,
+        "otros_ing_tot_balance": otros_ing_para_pyg,
+        "otros_ing_balance_bruto": otros_ing_balance_all,
+        "otros_ing_auditado": total_otros_ingresos,
+        "gastos_51": gastos_51,
+        "rows_51": rows_51,
+        "gastos_52": gastos_52,
+        "rows_52": rows_52,
+        "gastos_53": gastos_53,
+        "rows_53": rows_53,
+        "total_gastos_5": gastos_51 + gastos_52 + gastos_53,
+        "utilidad_operacional": utilidad_operacional,
+        "utilidad_neta": utilidad_neta,
+        "reglas_activas": dict(reglas),
+    }
 
     return {
         "transporte_por_sede": transporte_sede,
@@ -366,7 +642,236 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
         "netforms": netforms,
         "descuentos": descuentos,
         "ajuste_peso": ajuste_peso,
-        "sobrantes_caja": sobrantes_caja
+        "sobrantes_caja": sobrantes_caja,
+        "pyg_resumen": pyg_resumen,
+    }
+
+
+def leer_trial_balance_odoo(ruta_tb, client_to_cc=None, reglas_override=None):
+    """
+    Lee de forma inteligente un Trial Balance / Balance de Comprobación de Odoo en Excel,
+    independientemente del nombre del archivo o nombre de la hoja.
+    Extrae automáticamente:
+      - Cuentas PUC de Otros Ingresos (4180, 4210, 4225, 4235, 4295) + reglas personalizadas del usuario
+      - Devoluciones de Otros Ingresos (grupo 4275*, ej. 42750102 / 42759501: Débito - Crédito, restando del total)
+      - Liquidación de Taller (Auteco + Autotécnica bajo 42354001)
+      - Arriendo UMA (Supermotos UMA bajo 42354001)
+      - Devoluciones en ventas (cuentas 4175)
+    """
+    cuentas = extraer_cuentas_raw_trial_balance(ruta_tb)
+    return _construir_resumen_balance_desde_cuentas(cuentas, client_to_cc=client_to_cc, reglas_override=reglas_override)
+
+
+def analizar_cuentas_balance_preview(cuentas, reglas_override=None, cuentas_excluidas_gastos=None):
+    """
+    Genera en memoria (<5ms) la vista previa completa en tiempo real de todas las cuentas P&G (41/42/51/52/53/61)
+    y cualquier cuenta con regla manual, mostrando exactamente en qué cálculo entra cada una, qué cuentas están
+    parciales (como 42354001 en modo Auto) o fuera de Otros Ingresos (como 42957101), y el total resultante.
+    """
+    cfg = cargar_config_vendedores()
+    if reglas_override is None:
+        reglas = dict(cfg.get("reglas_cuentas_balance", {}))
+    else:
+        reglas = {
+            str(k).strip(): str(v).strip().upper()
+            for k, v in reglas_override.items()
+            if str(k).strip() and str(v).strip().upper() in REGLAS_BALANCE_LABELS and str(v).strip().upper() != "AUTO"
+        }
+
+    if cuentas_excluidas_gastos is None:
+        excl_gastos = [str(x).strip() for x in cfg.get("cuentas_excluidas_gastos", ["53152001"]) if str(x).strip()]
+    else:
+        excl_gastos = [str(x).strip() for x in cuentas_excluidas_gastos if str(x).strip()]
+
+    tb_data = _construir_resumen_balance_desde_cuentas(
+        cuentas, client_to_cc=None, reglas_override=reglas, cuentas_excluidas_gastos=excl_gastos
+    )
+
+    all_keys = list(cuentas.keys())
+    def _is_leaf(k):
+        is_parent = any(other != k and other.startswith(k) for other in all_keys)
+        return (not is_parent) or len(k) >= 8
+
+    def _gasto_excl(k):
+        if k == "53052001":
+            return False
+        return any(ex and (k == ex or k.startswith(ex)) for ex in excl_gastos)
+
+    # Cuentas P&G del Balance con movimiento + cualquier cuenta configurada manualmente
+    candidatas = set()
+    for k in all_keys:
+        if _is_leaf(k) and k.startswith(("41", "42", "51", "52", "53", "61")):
+            v = cuentas[k]
+            if float(v.get("debit", 0.0)) != 0.0 or float(v.get("credit", 0.0)) != 0.0 or k in reglas:
+                candidatas.add(k)
+    for k_reg in reglas.keys():
+        candidatas.add(k_reg)
+
+    filas_cuentas = []
+    excluidas_cnt = 0
+    parciales_cnt = 0
+    no_incluidas_cnt = 0
+
+    for k in sorted(candidatas):
+        v = cuentas.get(k)
+        en_balance = v is not None
+        nm = str(v.get("name", "")).strip() if v else "(No aparece en este Balance)"
+        deb = float(v.get("debit", 0.0)) if v else 0.0
+        cred = float(v.get("credit", 0.0)) if v else 0.0
+        s_fin = float(v.get("saldo_fin", 0.0)) if v else 0.0
+        partners = v.get("partners", {}) if v else {}
+        r_actual = reglas.get(k, "AUTO")
+
+        incluida = True
+        parcial = False
+        rubro_efectivo = ""
+        valor_calc = 0.0
+        diagnostico = ""
+
+        if r_actual == "EXCLUIR":
+            incluida = False
+            rubro_efectivo = "Excluida"
+            valor_calc = 0.0
+            diagnostico = "🚫 Excluida manualmente del cálculo."
+            excluidas_cnt += 1
+        elif r_actual == "OTROS_INGRESOS":
+            rubro_efectivo = "Otros Ingresos (+)"
+            valor_calc = cred - deb
+            if k == "42354001":
+                diagnostico = f"✏️ 100% incluida en Otros Ingresos (UMA ${tb_data['arriendo_uma']:,.0f} + Taller ${tb_data['liq_taller_total']:,.0f})."
+            else:
+                diagnostico = "✏️ Incluida manualmente en Otros Ingresos (Crédito - Débito)."
+        elif r_actual == "OTROS_INGRESOS_RESTA":
+            rubro_efectivo = "Otros Ingresos (-)"
+            valor_calc = -(deb - cred)
+            diagnostico = "✏️ Resta manualmente en Otros Ingresos (Débito - Crédito)."
+        elif r_actual == "INGRESOS_OP":
+            rubro_efectivo = "Ingresos Operacionales (41)"
+            valor_calc = cred - deb
+            diagnostico = "✏️ Asignada manualmente a Ingresos Operacionales."
+        elif r_actual == "DEVOLUCIONES_4175":
+            rubro_efectivo = "Devoluciones Ventas (-)"
+            valor_calc = -(deb - cred)
+            diagnostico = "✏️ Asignada manualmente a Devoluciones en Ventas."
+        elif r_actual == "COSTO_61":
+            rubro_efectivo = "Costo de Ventas (61)"
+            valor_calc = deb - cred
+            diagnostico = "✏️ Asignada manualmente a Costo de Ventas (61)."
+        elif r_actual == "GASTOS_51":
+            rubro_efectivo = "Gastos Admin (51)"
+            valor_calc = deb - cred
+            diagnostico = "✏️ Asignada manualmente a Gastos de Administración."
+        elif r_actual == "GASTOS_52":
+            rubro_efectivo = "Gastos Ventas (52)"
+            valor_calc = deb - cred
+            diagnostico = "✏️ Asignada manualmente a Gastos de Ventas."
+        elif r_actual == "GASTOS_53":
+            rubro_efectivo = "Gastos No Op / Fin. (53)"
+            valor_calc = deb - cred
+            diagnostico = "✏️ Asignada manualmente a Gastos Financieros / No Op."
+        else:
+            # MODO AUTO (lógica original exacta)
+            if k == "42354001":
+                uma_v = tb_data.get("arriendo_uma", 0.0)
+                tal_v = tb_data.get("liq_taller_total", 0.0)
+                parcial = True
+                parciales_cnt += 1
+                rubro_efectivo = "Otros Ingresos (Parcial: solo UMA)"
+                valor_calc = uma_v
+                diagnostico = (
+                    f"⚠️ PARCIAL en Auto: Solo Arriendo UMA (${uma_v:,.0f}) suma en Otros Ingresos; "
+                    f"Taller Auteco+Autotécnica (${tal_v:,.0f}) va separado por Ventas. "
+                    f"Cambia a 'Otros Ingresos (+)' para incluir el 100% (${cred - deb:,.0f})."
+                )
+            elif k in CUENTAS_OTROS_INGRESOS_DEFAULT:
+                rubro_efectivo = "Otros Ingresos (+)"
+                valor_calc = cred - deb
+                diagnostico = "✅ Incluida automáticamente en Otros Ingresos."
+            elif k.startswith("4275"):
+                rubro_efectivo = "Otros Ingresos (4275: Crédito - Débito)"
+                valor_calc = cred - deb
+                diagnostico = f"✅ Separada automáticamente en Otros Ingresos (Crédito - Débito = ${cred - deb:,.2f})."
+            elif k.startswith("42") or k.startswith("4180"):
+                incluida = False
+                no_incluidas_cnt += 1
+                rubro_efectivo = "No incluida en Otros Ingresos"
+                valor_calc = 0.0
+                diagnostico = (
+                    f"⚠️ NO incluida en 'Otros Ingresos' auditados (Neto Balance: ${cred - deb:,.0f}). "
+                    f"Marca la casilla o cambia a 'Otros Ingresos (+)' para incluirla."
+                )
+            elif k.startswith("4175"):
+                rubro_efectivo = "Devoluciones Ventas (-)"
+                valor_calc = -(deb - cred)
+                diagnostico = "✅ Incluida automáticamente en Devoluciones en Ventas."
+            elif k.startswith("41"):
+                rubro_efectivo = "Ingresos Operacionales (41)"
+                valor_calc = cred - deb
+                diagnostico = "✅ Incluida automáticamente en Ingresos Operacionales."
+            elif k.startswith("61"):
+                rubro_efectivo = "Costo de Ventas (61)"
+                valor_calc = deb - cred
+                diagnostico = "✅ Incluida automáticamente en Costo de Ventas (61)."
+            elif k.startswith("5"):
+                if _gasto_excl(k):
+                    incluida = False
+                    excluidas_cnt += 1
+                    rubro_efectivo = "Excluida (Gastos CC)"
+                    valor_calc = 0.0
+                    diagnostico = "🚫 Excluida por regla en 'Cuentas Excluidas de Gastos'."
+                else:
+                    rubro_efectivo = "Gastos Admin (51)" if k.startswith("51") else ("Gastos Ventas (52)" if k.startswith("52") else "Gastos No Op / Fin. (53)")
+                    valor_calc = deb - cred
+                    diagnostico = "✅ Incluida automáticamente en Gastos."
+            else:
+                incluida = False
+                rubro_efectivo = "Otra cuenta Balance"
+                valor_calc = 0.0
+                diagnostico = "Cuenta fuera de P&G (asígnale un rubro si deseas incluirla)."
+
+        filas_cuentas.append({
+            "codigo": k,
+            "nombre": nm,
+            "en_balance": en_balance,
+            "debito": deb,
+            "credito": cred,
+            "neto_balance": (cred - deb) if k.startswith("4") else (deb - cred),
+            "saldo_fin": s_fin,
+            "regla_actual": r_actual,
+            "rubro_efectivo": rubro_efectivo,
+            "incluida": incluida,
+            "parcial": parcial,
+            "valor_en_calculo": valor_calc,
+            "diagnostico": diagnostico,
+            "partners": partners,
+        })
+
+    pyg = tb_data["pyg_resumen"]
+    kpis = {
+        "ing_41_bruto": pyg["ing_41_bruto"],
+        "dev_4175_net": pyg["dev_4175_net"],
+        "ing_op_netos": pyg["ing_op_netos"],
+        "costo_61": pyg["costo_61"],
+        "utilidad_bruta": pyg["utilidad_bruta"],
+        "otros_ingresos": tb_data["total_otros_ingresos"],
+        "otros_ing_balance_bruto": pyg["otros_ing_balance_bruto"],
+        "gastos_51": pyg["gastos_51"],
+        "gastos_52": pyg["gastos_52"],
+        "gastos_53": pyg["gastos_53"],
+        "gastos_total": pyg["total_gastos_5"],
+        "utilidad_operacional": pyg["utilidad_operacional"],
+        "utilidad_neta": pyg["utilidad_neta"],
+        "excluidas_count": excluidas_cnt,
+        "parciales_count": parciales_cnt,
+        "no_incluidas_count": no_incluidas_cnt,
+        "manuales_count": len(reglas),
+    }
+
+    return {
+        "tb_data": tb_data,
+        "kpis": kpis,
+        "filas_cuentas": filas_cuentas,
+        "reglas_activas": dict(reglas),
     }
 
 def _leer_excel_inteligente(ruta_archivo):
@@ -2498,7 +3003,7 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
         c = ws.cell(15, i, h)
         c.font = f_th; c.fill = fill_th; c.alignment = a_center; c.border = b_grid
 
-    val_nd_m1 = "='Otros Ingresos y Balance'!E16" if tb_data else 93000.0
+    val_nd_m1 = "='Otros Ingresos y Balance'!E16" if tb_data else 0.0
     # Datos Módulo 1 (Líneas)
     m1_data = [
         ("Vehículos Generales", 41350201, "Comercial", f"='Consolidado por Sede'!C{tot_sed_r}", "=E16/$E$24"),
@@ -2697,7 +3202,7 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
 
 
 
-def _crear_hoja_separador_y_operacion(wb, det_max_r, sedes):
+def _crear_hoja_separador_y_operacion(wb, det_max_r, sedes, tb_data=None):
     """
     Crea la hoja 'Separador y Operación' replicando y superando el formato manual
     de 'Separador' y 'Ventas' de Camila, 100% automatizado con fórmulas vivas:
@@ -2914,10 +3419,21 @@ def _crear_hoja_separador_y_operacion(wb, det_max_r, sedes):
     ws_sep.row_dimensions[r_curr].height = 22
     r_curr += 1
 
+    # Gastos Operacionales de Transporte 100% dinámicos desde el Balance Odoo cargado (cero valores fijos)
+    gasto_transporte_din = 0.0
+    if tb_data and isinstance(tb_data, dict):
+        ctas_tb = tb_data.get("cuentas", {})
+        reglas_tb = tb_data.get("pyg_resumen", {}).get("reglas_activas", {})
+        for c_tr in ("51355001", "52355001", "51953501", "52953501"):
+            if reglas_tb.get(c_tr) == "EXCLUIR":
+                continue
+            if c_tr in ctas_tb:
+                gasto_transporte_din += float(ctas_tb[c_tr].get("debit", 0.0)) - float(ctas_tb[c_tr].get("credit", 0.0))
+
     r_t_start = r_curr
     tra_rows = [
         ("Ingresos Facturados de Transporte", "41450501", f"=J{tot_sep_r}"),
-        ("(-) Gastos Operacionales de Transporte", "51953501 (Gastos)", 17940902.48),
+        ("(-) Gastos Operacionales de Transporte", "51355001 / 52355001 / 51953501 / 52953501", gasto_transporte_din),
     ]
     for nom, cta, val in tra_rows:
         ws_sep.cell(r_curr, 2, nom).font = f_td_bold if "(-)" in nom else f_td
@@ -2981,7 +3497,7 @@ def _detectar_periodo(ruta_entrada=None, ruta_gastos=None, ruta_tb=None):
     return f"PERÍODO {year_str}"
 
 
-def _style_pastel_gastos(ws, accounts_51, accounts_52, accounts_53, sede_data, sedes_keys, periodo_label="OCTUBRE 2026"):
+def _style_pastel_gastos(ws, accounts_51, accounts_52, accounts_53, sede_data, sedes_keys, periodo_label="PERÍODO ACTUAL"):
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
 
@@ -3149,7 +3665,7 @@ def _style_pastel_utilidad(
     r_sub_53,
     tot_sed_r=14,
     tot_s3_costo_row=47,
-    periodo_label="OCTUBRE 2026",
+    periodo_label="PERÍODO ACTUAL",
     sede_row_map=None
 ):
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -3260,7 +3776,7 @@ def _style_pastel_utilidad(
         col_l = get_column_letter(col_i)
         c = ws.cell(row=26, column=col_i, value=f"=+{col_l}25/$J$25")
         c.font = f_bold; c.border = subtotal_border; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '0.00%'
-    c_tot_p = ws.cell(row=26, column=10, value="=1.0")
+    c_tot_p = ws.cell(row=26, column=10, value="=IF($J$25=0,0,J25/$J$25)")
     c_tot_p.font = f_bold; c_tot_p.border = subtotal_border; c_tot_p.alignment = Alignment(horizontal='right', vertical='center'); c_tot_p.number_format = '0.00%'
 
     # 4. TABLA 3: ANÁLISIS DE COBERTURA OPERACIONAL POR SEDE (VENTAS NETAS VS GASTOS CC)
@@ -3332,7 +3848,7 @@ def _style_pastel_utilidad(
         c = ws.cell(row=34, column=col_i, value=f"=+{col_l}33/{col_l}31")
         c.font = f_bold; c.border = box_border; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '0.00%'
 
-    ws.cell(row=36, column=2, value="Nota de Costos: El Costo de Ventas (Grupo 61) no se distribuye por sede en este cuadro porque en el Balance de Prueba de Odoo se registra de forma global ($1.630.192.415,02) para toda la empresa. Distribuirlo por sede sin un registro contable oficial sería una estimación no soportada.").font = f_subtitle
+    ws.cell(row=36, column=2, value="Nota de Costos: El Costo de Ventas (Grupo 61) no se distribuye por sede en este cuadro porque en el Balance de Prueba de Odoo se registra de forma global para toda la empresa (ver fila 9 arriba y hoja 'Otros Ingresos y Balance'). Distribuirlo por sede sin un registro contable oficial sería una estimación no soportada.").font = f_subtitle
 
     widths_util = {'A': 4, 'B': 46, 'C': 22, 'D': 22, 'E': 20, 'F': 20, 'G': 20, 'H': 20, 'I': 20, 'J': 24, 'K': 16}
     for col_l, w in widths_util.items():
@@ -4617,7 +5133,7 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                 ("Liquidación de Taller (Auteco + Autotécnica)", "42354001 (Taller de Vehículos)", "Facturas Cta 42", f"='Consolidado por Sede'!G{tot_sed_r}"),
                 ("Arriendo Sede UMA (Supermotos UMA SAS)", "42354001 (Arriendo UMA)", "Facturas Cta 42", f"='Consolidado por Sede'!H{tot_sed_r}"),
                 ("(-) Devoluciones en Ventas y Notas Crédito", "4175 (Devoluciones Comerciales)", "Notas Crédito Efectivas (DB)", f"='Consolidado por Sede'!L{tot_sed_r}"),
-                ("(+) Notas Débito en Ventas (Ajustes 4175)", "41750506 (Reversión Devoluciones)", "Nota Débito (CR)", tb_data.get("dev_4175_cred", 93000.0)),
+                ("(+) Notas Débito en Ventas (Ajustes 4175)", "41750506 (Reversión Devoluciones)", "Nota Débito (CR)", tb_data.get("dev_4175_cred", 0.0)),
             ]
 
             curr_b_r = 9
@@ -4740,10 +5256,8 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                 c_cred = ws_bal.cell(curr_b_r, 5, cred_val)
                 c_cred.font = f_dat_bold; c_cred.alignment = a_right; c_cred.number_format = NF_CURR_DEC; c_cred.fill = r_fill; c_cred.border = b_thin
 
-                # Saldo Reconocido:
-                # - Cuentas de naturaleza débito (grupo 4275*): -(Débito - Crédito) para restar del Total Otros Ingresos
-                # - Cuentas de ingreso normales: Crédito (Col E) - Débito (Col D)
-                formula_saldo = f"=-(D{curr_b_r}-E{curr_b_r})" if item.get("naturaleza_debito") else f"=E{curr_b_r}-D{curr_b_r}"
+                # Saldo Reconocido (100% dinámico en Excel: Crédito Col E - Débito Col D, incluyendo 42750102/4275*)
+                formula_saldo = f"=E{curr_b_r}-D{curr_b_r}"
                 c_net = ws_bal.cell(curr_b_r, 6, formula_saldo)
                 c_net.font = f_dat_bold; c_net.alignment = a_right; c_net.number_format = NF_CURR_DEC; c_net.fill = r_fill; c_net.border = b_thin
 
@@ -4858,16 +5372,25 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                 ("42354001", "TALLER DE VEHICULOS (TALLER Y UMA)"),
             ]
 
+            # Observaciones 100% dinámicas calculadas a partir del Balance cargado (cero valores fijos)
+            _bal_41350601 = tb_data["cuentas"].get("41350601", {}).get("credit", 0.0)
+            _bal_41350108 = tb_data["cuentas"].get("41350108", {}).get("credit", 0.0)
+            _bal_4175_deb = tb_data.get("dev_4175_deb", 0.0)
+            _bal_4175_cred = tb_data.get("dev_4175_cred", 0.0)
+            _bal_42354001 = tb_data["cuentas"].get("42354001", {}).get("credit", 0.0) - tb_data["cuentas"].get("42354001", {}).get("debit", 0.0)
+            _bal_4145_cnt = len([p for p in tb_data["cuentas"].get("41450501", {}).get("partners", {}) if not p.startswith("Total ")])
+            _bal_4145_val = tb_data["cuentas"].get("41450501", {}).get("credit", 0.0) - tb_data["cuentas"].get("41450501", {}).get("debit", 0.0)
+
             obs_sec3 = {
-                "41350201": "Venta motos exentas. Compensada con flete reclasificado a 4145 y accesorios al 19% en 41350202",
-                "41350202": "Venta de vehículos y accesorios gravados 19%. Total motos facturado vs balance concilia al 99.8%",
-                "41350601": "Facturación incluye Aceites. Al sumar 41350601 ($8.38M) + 41350108 ($7.40M) = $15.78M concilia al 99.6%",
-                "41350108": "Registrado en balance en cuenta propia. En facturación está integrado en repuestos exentos (41350601)",
-                "41350602": "Venta de repuestos 19% (Conciliado con variación mínima de $10.580)",
-                "41450501": "Flete facturado en el valor de la moto ($170k/$180k a 148 compradores). Odoo lo separa a 4145",
-                "4175": "Conciliado 100% exacto ($89.552.813)",
-                "41750506": "Conciliado 100% exacto ($93.000)",
-                "42354001": "Conciliado 100% exacto ($12.895.489)",
+                "41350201": "Venta vehículos exentos del período. Compensada con fletes en 41450501 y accesorios gravados en 41350202.",
+                "41350202": "Venta de vehículos y accesorios gravados al 19% según facturación y Balance del período.",
+                "41350601": f"Facturación incluye aceites. Suma Balance 41350601 (${_bal_41350601:,.0f}) + 41350108 (${_bal_41350108:,.0f}) = ${_bal_41350601 + _bal_41350108:,.0f}.",
+                "41350108": f"Aceites exentos en Balance (${_bal_41350108:,.0f}); en facturación suele venir integrado en repuestos exentos (41350601).",
+                "41350602": "Venta de repuestos gravados al 19% comparada dinámicamente contra el Balance del período.",
+                "41450501": f"Fletes separados en cuenta 41450501 del Balance (${_bal_4145_val:,.0f} en {_bal_4145_cnt} terceros del período).",
+                "4175": f"Devoluciones en ventas (Débito Balance 4175: ${_bal_4175_deb:,.2f}).",
+                "41750506": f"Notas Débito / Reversión devoluciones (Crédito Balance 4175: ${_bal_4175_cred:,.2f}).",
+                "42354001": f"Taller de vehículos + Arriendo UMA según Balance del período (${_bal_42354001:,.2f}).",
             }
 
             det_puc_col = f"'Detalle Ventas'!$AI$2:$AI${det_max_r}"
@@ -4958,8 +5481,8 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                     f"=E{s3_start}+E{s3_start+1}",
                     f"=H{s3_start}+H{s3_start+1}",
                     "=D{curr}-E{curr}",
-                    "=1-ABS(F{curr}/D{curr})",
-                    "Conciliado al 99.83%. Variación residual de solo $3.35M (0.17%) en una venta de $1.961M. Odoo reclasificó internamente $30.60M de fletes a la cuenta 41450501."
+                    "=IF(D{curr}=0,IF(E{curr}=0,1,0),1-ABS(F{curr}/D{curr}))",
+                    f"Cruce dinámico de ventas de vehículos vs Balance Odoo del período (fletes reclasificados en 41450501: ${_bal_4145_val:,.0f})."
                 ),
                 (
                     "2. Venta de Repuestos y Lubricantes",
@@ -4967,8 +5490,8 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                     f"=E{s3_start+2}+E{s3_start+3}+E{s3_start+4}",
                     f"=H{s3_start+2}+H{s3_start+3}+H{s3_start+4}",
                     "=D{curr}-E{curr}",
-                    "=1-ABS(F{curr}/D{curr})",
-                    "Conciliado al 99.71%. La cuenta 41350108 ($7.406.000) de Odoo absorbe los aceites facturados en mostrador junto con repuestos. Diferencia neta es de solo $49.420."
+                    "=IF(D{curr}=0,IF(E{curr}=0,1,0),1-ABS(F{curr}/D{curr}))",
+                    f"Cruce dinámico de repuestos y aceites (41350108 Balance: ${_bal_41350108:,.0f}) contra facturación del período."
                 ),
                 (
                     "3. Devoluciones y Descuentos en Ventas",
@@ -4976,8 +5499,8 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                     f"=E{s3_start+6}+E{s3_start+7}",
                     f"=H{s3_start+6}+H{s3_start+7}",
                     "=D{curr}-E{curr}",
-                    "=1.0",
-                    "Conciliado 100% exacto al centavo ($89.459.812,75). Todas las notas crédito de facturación cruzan perfectamente contra el balance de prueba de Odoo."
+                    "=IF(D{curr}=0,IF(E{curr}=0,1,0),1-ABS(F{curr}/D{curr}))",
+                    f"Cruce dinámico de notas crédito/débito de facturación contra Balance 4175 (Neto Balance: ${_bal_4175_deb - _bal_4175_cred:,.2f})."
                 ),
                 (
                     "4. Servicios de Taller y Arriendos",
@@ -4985,8 +5508,8 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                     f"=E{s3_start+8}",
                     f"=H{s3_start+8}",
                     "=D{curr}-E{curr}",
-                    "=1.0",
-                    "Conciliado 100% exacto al centavo ($12.895.489,20) contra liquidaciones de garantías Auteco y contratos de arrendamiento UMA."
+                    "=IF(D{curr}=0,IF(E{curr}=0,1,0),1-ABS(F{curr}/D{curr}))",
+                    f"Cruce dinámico de liquidaciones de taller Auteco/Autotécnica y Arriendo UMA contra Balance 42354001 (${_bal_42354001:,.2f})."
                 ),
                 (
                     "5. Fletes de Entrega y Transporte",
@@ -4995,7 +5518,7 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                     f"=H{s3_start+5}",
                     "=D{curr}-E{curr}",
                     "Reclasificado",
-                    "Reclasificación contable interna de Odoo: abonó $170k/$180k por cada moto vendida (148 compradores en balance) a transporte en lugar de vehículos."
+                    f"Fletes contabilizados por Odoo en la cuenta 41450501 del Balance (${_bal_4145_val:,.2f} en {_bal_4145_cnt} terceros del período)."
                 ),
             ]
 
@@ -5036,7 +5559,7 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
 
     # Crear Hoja Matriz Separador y Operación (Estructura de Camila Ultra Mejorada)
     try:
-        _crear_hoja_separador_y_operacion(wb, det_max_r, sedes)
+        _crear_hoja_separador_y_operacion(wb, det_max_r, sedes, tb_data=tb_data)
     except Exception as e_sep:
         print(f"Error al generar Hoja Separador y Operación: {e_sep}")
 
@@ -5680,4 +6203,353 @@ def procesar_comparativo_multi_mes(lista_periodos, ruta_salida=None):
         'ruta_guardada': ruta_salida,
         'total_periodos': n_per,
         'periodos': [p['periodo'] for p in periodos_data]
+    }
+
+
+def procesar_informe_solo_balance(ruta_tb, ruta_salida=None, ruta_gastos=None):
+    """
+    Genera un informe ejecutivo completo directamente desde el Balance de Comprobación Odoo
+    (sin requerir obligatoriamente el archivo de Ventas ni Notas Crédito ni DIAN).
+    Incluye:
+      1. Resumen Balance y P&G (Estado de Resultados del período con fórmulas vivas)
+      2. Otros Ingresos y Costos 61 (desglose auditado de Otros Ingresos, Taller, Arriendo UMA, 4175/4275 y Grupo 61)
+      3. Detalle Cuentas P&G (todas las cuentas de resultados 41/42/51/52/53/61)
+      4. Detalle Balance Completo (todas las cuentas del Balance Odoo)
+    Si además se adjunta ruta_gastos, anexa también el resumen de Gastos por Centro de Costo.
+    """
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    import datetime
+
+    if not ruta_tb or not os.path.exists(ruta_tb):
+        raise ValueError("Debe seleccionar un archivo de Balance de Comprobación (Trial Balance Odoo) válido.")
+
+    if not ruta_salida:
+        dir_name = os.path.dirname(ruta_tb) or "."
+        ruta_salida = os.path.join(dir_name, "Informe_Balance_Odoo.xlsx")
+    ruta_salida = _asegurar_ruta_disponible(ruta_salida)
+
+    tb_data = leer_trial_balance_odoo(ruta_tb)
+    cuentas = tb_data.get("cuentas", {})
+    if not cuentas:
+        raise ValueError("El archivo de Balance Odoo no contiene cuentas reconocibles.")
+
+    def _leaf_keys(prefix):
+        keys = [k for k in cuentas.keys() if str(k).startswith(prefix)]
+        out = []
+        for k in keys:
+            is_parent = any(other != k and other.startswith(k) for other in keys)
+            if not is_parent or len(k) >= 8:
+                out.append(k)
+        return sorted(out)
+
+    def _sum_group(prefix, nature_credit=True, exclude_prefixes=()):
+        total = 0.0
+        rows_g = []
+        for k in _leaf_keys(prefix):
+            if any(k.startswith(ep) for ep in exclude_prefixes):
+                continue
+            v = cuentas[k]
+            deb = float(v.get("debit", 0.0))
+            cred = float(v.get("credit", 0.0))
+            net = (cred - deb) if nature_credit else (deb - cred)
+            if deb != 0.0 or cred != 0.0:
+                rows_g.append((k, str(v.get("name", "")).strip(), deb, cred, net, float(v.get("saldo_fin", 0.0))))
+                total += net
+        return total, rows_g
+
+    # Consumir el resumen P&G ya calculado respetando reglas configurables y exclusiones
+    pyg = tb_data["pyg_resumen"]
+    ing_41_bruto = pyg["ing_41_bruto"]
+    rows_41 = pyg["rows_41"]
+    dev_4175_net = pyg["dev_4175_net"]
+    ing_op_netos = pyg["ing_op_netos"]
+
+    costo_61 = pyg["costo_61"]
+    utilidad_bruta = pyg["utilidad_bruta"]
+
+    otros_ing_tot_balance = pyg["otros_ing_tot_balance"]
+    otros_ing_auditado = pyg["otros_ing_auditado"]
+    _, rows_4175 = _sum_group("4175", nature_credit=True)
+    _, rows_4180 = _sum_group("4180", nature_credit=True)
+    _, rows_42_sin_dev = _sum_group("42", nature_credit=True, exclude_prefixes=("4275",))
+    _, rows_4275 = _sum_group("4275", nature_credit=True)
+
+    gastos_51, rows_51 = pyg["gastos_51"], pyg["rows_51"]
+    gastos_52, rows_52 = pyg["gastos_52"], pyg["rows_52"]
+    gastos_53, rows_53 = pyg["gastos_53"], pyg["rows_53"]
+    total_gastos_5 = pyg["total_gastos_5"]
+
+    utilidad_operacional = pyg["utilidad_operacional"]
+    utilidad_neta = pyg["utilidad_neta"]
+
+    wb = openpyxl.Workbook()
+
+    # Estilos ejecutivos coherentes con el sistema
+    FONT = "Segoe UI"
+    f_title = Font(name=FONT, size=14, bold=True, color="0F172A")
+    f_sub = Font(name=FONT, size=10, italic=True, color="475569")
+    f_sec = Font(name=FONT, size=11, bold=True, color="1E3A8A")
+    f_hdr = Font(name=FONT, size=10, bold=True, color="FFFFFF")
+    f_dat = Font(name=FONT, size=10, color="0F172A")
+    f_bold = Font(name=FONT, size=10, bold=True, color="0F172A")
+    f_grand = Font(name=FONT, size=11, bold=True, color="FFFFFF")
+
+    fill_hdr = PatternFill("solid", fgColor="1E3A8A")
+    fill_sub = PatternFill("solid", fgColor="E2E8F0")
+    fill_zebra = PatternFill("solid", fgColor="F8FAFC")
+    fill_mint = PatternFill("solid", fgColor="D1FAE5")
+    fill_amber = PatternFill("solid", fgColor="FEF3C7")
+    fill_grand = PatternFill("solid", fgColor="0F172A")
+
+    thin = Side(style="thin", color="CBD5E1")
+    dbl = Side(style="double", color="0F172A")
+    b_thin = Border(left=thin, right=thin, top=thin, bottom=thin)
+    b_tot = Border(left=thin, right=thin, top=thin, bottom=dbl)
+
+    a_left = Alignment(horizontal="left", vertical="center")
+    a_center = Alignment(horizontal="center", vertical="center")
+    a_right = Alignment(horizontal="right", vertical="center")
+    NF_CURR = "$#,##0.00;($#,##0.00);\"-\""
+    NF_PCT = "0.0%"
+
+    # ==========================================================
+    # HOJA 1: RESUMEN BALANCE Y P&G
+    # ==========================================================
+    ws1 = wb.active
+    ws1.title = "Resumen Balance y P&G"
+    ws1.views.sheetView[0].showGridLines = False
+
+    ws1.cell(2, 2, "INFORME EJECUTIVO DE BALANCE Y ESTADO DE RESULTADOS (MODO SOLO BALANCE ODOO)").font = f_title
+    ws1.cell(3, 2, f"Archivo fuente: {os.path.basename(ruta_tb)}  |  Generado: {datetime.datetime.now().strftime('%d/%m/%Y %H:%M')}").font = f_sub
+
+    ws1.cell(5, 2, "1. ESTADO DE RESULTADOS INTEGRAL (EXTRAÍDO DIRECTAMENTE DEL BALANCE ODOO)").font = f_sec
+    hdrs1 = ["Concepto Financiero", "Grupo PUC", "Valor del Período ($)", "% s/ Ing. Op. Netos", "Observación"]
+    for idx, h in enumerate(hdrs1, start=2):
+        c = ws1.cell(7, idx, h)
+        c.font = f_hdr; c.fill = fill_hdr; c.alignment = a_center; c.border = b_thin
+    ws1.row_dimensions[7].height = 24
+
+    filas_pyg = [
+        ("Ingresos Operacionales Brutos", "41 (exc. 4175/4180)", ing_41_bruto, "Ventas operacionales (Crédito - Débito)", False, None),
+        ("(-) Devoluciones en Ventas", "4175*", -dev_4175_net, "Devoluciones y rebajas en ventas (Débito - Crédito)", False, None),
+        ("(=) INGRESOS OPERACIONALES NETOS", "41 Neto", "=SUM(D8:D9)", "Base 100% del Estado de Resultados", True, fill_sub),
+        ("(-) Costo de Ventas", "61*", -costo_61, "Ver detalle cuenta por cuenta en 'Otros Ingresos y Costos 61'", False, None),
+        ("(=) UTILIDAD BRUTA OPERACIONAL", "41 - 61", "=D10+D11", "Margen bruto operacional", True, fill_mint),
+        ("(-) Gastos de Administración", "51*", -gastos_51, f"{len(rows_51)} cuentas auxiliares con movimiento", False, None),
+        ("(-) Gastos de Ventas", "52*", -gastos_52, f"{len(rows_52)} cuentas auxiliares con movimiento", False, None),
+        ("(=) UTILIDAD OPERACIONAL (EBIT)", "Utilidad Bruta - 51 - 52", "=D12+D13+D14", "Resultado propio de la operación", True, fill_sub),
+        ("(+) Otros Ingresos No Operacionales (Neto)", "42* + 4180*", otros_ing_tot_balance, f"Incluye Cesantías, Arriendo UMA, Taller, Comisiones, 4275", False, None),
+        ("(-) Gastos No Operacionales / Financieros", "53*", -gastos_53, f"{len(rows_53)} cuentas auxiliares con movimiento", False, None),
+        ("(=) UTILIDAD NETA DEL PERÍODO (ANTES IMPUESTOS)", "Resultado Integral", "=D15+D16+D17", "Resultado neto consolidado del Balance Odoo", True, fill_grand),
+    ]
+
+    for idx_f, (conc, grp, val, obs, is_b, fl) in enumerate(filas_pyg, start=8):
+        ws1.row_dimensions[idx_f].height = 22 if is_b else 20
+        is_grand = (fl == fill_grand)
+        f_use = f_grand if is_grand else (f_bold if is_b else f_dat)
+        b_use = b_tot if is_b else b_thin
+
+        c2 = ws1.cell(idx_f, 2, conc); c2.font = f_use; c2.alignment = a_left; c2.border = b_use
+        c3 = ws1.cell(idx_f, 3, grp); c3.font = f_use; c3.alignment = a_center; c3.border = b_use
+        c4 = ws1.cell(idx_f, 4, val); c4.font = f_use; c4.alignment = a_right; c4.number_format = NF_CURR; c4.border = b_use
+        c5 = ws1.cell(idx_f, 5, f"=IF($D$10<>0, D{idx_f}/$D$10, 0)"); c5.font = f_use; c5.alignment = a_right; c5.number_format = NF_PCT; c5.border = b_use
+        c6 = ws1.cell(idx_f, 6, obs); c6.font = f_use; c6.alignment = a_left; c6.border = b_use
+
+        if fl:
+            for ci in range(2, 7):
+                ws1.cell(idx_f, ci).fill = fl
+        elif idx_f % 2 == 1:
+            for ci in range(2, 7):
+                ws1.cell(idx_f, ci).fill = fill_zebra
+
+    # Nota informativa si el usuario quiere el desglose por sede/vendedor
+    ws1.cell(20, 2, "ℹ️ Nota: Este informe se generó únicamente con el Balance Odoo. Si deseas también el desglose de ventas por Vendedor y Centro de Costo, adjunta el archivo de Ventas.").font = f_sub
+
+    ws1.column_dimensions["A"].width = 3
+    ws1.column_dimensions["B"].width = 46
+    ws1.column_dimensions["C"].width = 24
+    ws1.column_dimensions["D"].width = 24
+    ws1.column_dimensions["E"].width = 18
+    ws1.column_dimensions["F"].width = 52
+
+    # ==========================================================
+    # HOJA 2: OTROS INGRESOS Y COSTOS 61
+    # ==========================================================
+    ws2 = wb.create_sheet(title="Otros Ingresos y Costos 61")
+    ws2.views.sheetView[0].showGridLines = False
+
+    ws2.cell(2, 2, "DETALLE AUDITADO DE OTROS INGRESOS, TALLER, DEVOLUCIONES Y COSTO DE VENTAS (61)").font = f_title
+    ws2.cell(4, 2, "1. OTROS INGRESOS Y DEVOLUCIONES (4180 / 4210 / 4225 / 4235 / 4275 / 4295)").font = f_sec
+
+    hdrs2 = ["Concepto", "Cuentas PUC", "Débito ($)", "Crédito ($)", "Valor Neto ($)", "Detalle"]
+    for idx, h in enumerate(hdrs2, start=2):
+        c = ws2.cell(6, idx, h); c.font = f_hdr; c.fill = fill_hdr; c.alignment = a_center; c.border = b_thin
+    ws2.row_dimensions[6].height = 24
+
+    r2 = 7
+    for item in tb_data.get("otros_ingresos", []):
+        ws2.row_dimensions[r2].height = 20
+        ws2.cell(r2, 2, item.get("concepto", "")).alignment = a_left
+        ws2.cell(r2, 3, item.get("cuentas", "")).alignment = a_center
+        ws2.cell(r2, 4, float(item.get("debito", 0.0))).number_format = NF_CURR
+        ws2.cell(r2, 5, float(item.get("credito", 0.0))).number_format = NF_CURR
+        # Fórmula viva Crédito - Débito (100% dinámico, incluyendo 42750102/4275*)
+        ws2.cell(r2, 6, f"=E{r2}-D{r2}").number_format = NF_CURR
+        ws2.cell(r2, 7, item.get("detalle", "")).alignment = a_left
+        for ci in range(2, 8):
+            cell = ws2.cell(r2, ci)
+            cell.font = f_dat; cell.border = b_thin
+            if ci in (4, 5, 6): cell.alignment = a_right
+            if r2 % 2 == 0: cell.fill = fill_zebra
+        r2 += 1
+
+    # Fila total Otros Ingresos
+    ws2.row_dimensions[r2].height = 22
+    ws2.cell(r2, 2, "TOTAL OTROS INGRESOS AUDITADOS").alignment = a_left
+    ws2.cell(r2, 3, "-").alignment = a_center
+    ws2.cell(r2, 4, f"=SUM(D7:D{r2-1})").number_format = NF_CURR
+    ws2.cell(r2, 5, f"=SUM(E7:E{r2-1})").number_format = NF_CURR
+    ws2.cell(r2, 6, f"=SUM(F7:F{r2-1})").number_format = NF_CURR
+    ws2.cell(r2, 7, f"Liquidación Taller (Auteco+Autotécnica): ${tb_data.get('liq_taller_total', 0.0):,.2f}").alignment = a_left
+    for ci in range(2, 8):
+        c = ws2.cell(r2, ci); c.font = f_bold; c.fill = fill_amber; c.border = b_tot
+        if ci in (4, 5, 6): c.alignment = a_right
+    r2 += 3
+
+    # Sección 2: Costo de Ventas (Grupo 61)
+    ws2.cell(r2, 2, "2. DESGLOSE COSTO DE VENTAS (GRUPO 61 ODOO)").font = f_sec
+    r2 += 1
+    hdrs_c61 = ["Cuenta PUC", "Nombre de Cuenta", "Débito ($)", "Crédito ($)", "Costo Neto ($)", "Clasificación"]
+    for idx, h in enumerate(hdrs_c61, start=2):
+        c = ws2.cell(r2, idx, h); c.font = f_hdr; c.fill = fill_hdr; c.alignment = a_center; c.border = b_thin
+    ws2.row_dimensions[r2].height = 24
+    r2 += 1
+    c61_start = r2
+    for item in tb_data.get("costos_cuentas", []):
+        ws2.row_dimensions[r2].height = 20
+        ws2.cell(r2, 2, item.get("cuenta", "")).alignment = a_center
+        ws2.cell(r2, 3, item.get("nombre", "")).alignment = a_left
+        ws2.cell(r2, 4, float(item.get("debito", 0.0))).number_format = NF_CURR
+        ws2.cell(r2, 5, float(item.get("credito", 0.0))).number_format = NF_CURR
+        ws2.cell(r2, 6, f"=D{r2}-E{r2}").number_format = NF_CURR
+        ws2.cell(r2, 7, item.get("detalle", "")).alignment = a_left
+        for ci in range(2, 8):
+            cell = ws2.cell(r2, ci)
+            cell.font = f_dat; cell.border = b_thin
+            if ci in (4, 5, 6): cell.alignment = a_right
+            if r2 % 2 == 0: cell.fill = fill_zebra
+        r2 += 1
+    if r2 > c61_start:
+        ws2.row_dimensions[r2].height = 22
+        ws2.cell(r2, 2, "TOTAL COSTO 61").alignment = a_center
+        ws2.cell(r2, 3, "-").alignment = a_center
+        ws2.cell(r2, 4, f"=SUM(D{c61_start}:D{r2-1})").number_format = NF_CURR
+        ws2.cell(r2, 5, f"=SUM(E{c61_start}:E{r2-1})").number_format = NF_CURR
+        ws2.cell(r2, 6, f"=SUM(F{c61_start}:F{r2-1})").number_format = NF_CURR
+        ws2.cell(r2, 7, "Total Costo de Ventas").alignment = a_left
+        for ci in range(2, 8):
+            c = ws2.cell(r2, ci); c.font = f_bold; c.fill = fill_mint; c.border = b_tot
+            if ci in (4, 5, 6): c.alignment = a_right
+
+    ws2.column_dimensions["A"].width = 3
+    ws2.column_dimensions["B"].width = 38
+    ws2.column_dimensions["C"].width = 34
+    ws2.column_dimensions["D"].width = 20
+    ws2.column_dimensions["E"].width = 20
+    ws2.column_dimensions["F"].width = 22
+    ws2.column_dimensions["G"].width = 52
+
+    # ==========================================================
+    # HOJA 3: DETALLE CUENTAS P&G (41, 42, 51, 52, 53, 61)
+    # ==========================================================
+    ws3 = wb.create_sheet(title="Detalle Cuentas P&G")
+    ws3.views.sheetView[0].showGridLines = False
+    ws3.cell(2, 2, "DETALLE COMPLETO DE CUENTAS DE RESULTADOS DEL BALANCE ODOO (CLASES 4, 5 Y 6)").font = f_title
+
+    hdrs3 = ["Grupo", "Cuenta PUC", "Nombre de Cuenta", "Débito ($)", "Crédito ($)", "Movimiento Neto ($)", "Saldo Final ($)"]
+    for idx, h in enumerate(hdrs3, start=2):
+        c = ws3.cell(4, idx, h); c.font = f_hdr; c.fill = fill_hdr; c.alignment = a_center; c.border = b_thin
+    ws3.row_dimensions[4].height = 24
+
+    r3 = 5
+    grupos_det = [
+        ("41 - Ingresos Operacionales", rows_41, True),
+        ("4175 - Devoluciones Ventas (Cr - Db)", rows_4175, True),
+        ("4180 - Cesantías / Otros Ing.", rows_4180, True),
+        ("42 - Otros Ingresos (exc. 4275)", rows_42_sin_dev, True),
+        ("4275 - Dev. Otros Ingresos (Cr - Db)", rows_4275, True),
+        ("61 - Costo de Ventas", [(c["cuenta"], c["nombre"], c["debito"], c["credito"], c["costo_neto"], 0.0) for c in tb_data.get("costos_cuentas", [])], False),
+        ("51 - Gastos Administración", rows_51, False),
+        ("52 - Gastos de Ventas", rows_52, False),
+        ("53 - Gastos No Operacionales", rows_53, False),
+    ]
+    for grp_lbl, grp_rows, is_cred_minus_deb in grupos_det:
+        for cod, nom, deb, cred, net, sfin in grp_rows:
+            ws3.row_dimensions[r3].height = 19
+            ws3.cell(r3, 2, grp_lbl).alignment = a_left
+            ws3.cell(r3, 3, cod).alignment = a_center
+            ws3.cell(r3, 4, nom).alignment = a_left
+            ws3.cell(r3, 5, deb).number_format = NF_CURR
+            ws3.cell(r3, 6, cred).number_format = NF_CURR
+            ws3.cell(r3, 7, f"=F{r3}-E{r3}" if is_cred_minus_deb else f"=E{r3}-F{r3}").number_format = NF_CURR
+            ws3.cell(r3, 8, sfin).number_format = NF_CURR
+            for ci in range(2, 9):
+                cell = ws3.cell(r3, ci)
+                cell.font = f_dat; cell.border = b_thin
+                if ci >= 5: cell.alignment = a_right
+                if r3 % 2 == 0: cell.fill = fill_zebra
+            r3 += 1
+
+    ws3.auto_filter.ref = f"B4:H{max(4, r3 - 1)}"
+    ws3.column_dimensions["A"].width = 3
+    ws3.column_dimensions["B"].width = 28
+    ws3.column_dimensions["C"].width = 16
+    ws3.column_dimensions["D"].width = 46
+    for col_l in ("E", "F", "G", "H"):
+        ws3.column_dimensions[col_l].width = 20
+
+    # ==========================================================
+    # HOJA 4 (OPCIONAL): GASTOS POR CENTRO DE COSTO SI SE ADJUNTÓ
+    # ==========================================================
+    gastos_incluidos = False
+    if ruta_gastos and os.path.exists(ruta_gastos):
+        try:
+            df_g = _leer_excel_inteligente(ruta_gastos)
+            if df_g is not None and not df_g.empty:
+                ws4 = wb.create_sheet(title="Gastos CC (Adjunto)")
+                ws4.views.sheetView[0].showGridLines = False
+                for c_idx, col_name in enumerate(df_g.columns, start=1):
+                    c = ws4.cell(1, c_idx, str(col_name))
+                    c.font = f_hdr; c.fill = fill_hdr; c.alignment = a_center; c.border = b_thin
+                for r_i, row_vals in enumerate(df_g.itertuples(index=False), start=2):
+                    for c_i, val in enumerate(row_vals, start=1):
+                        ws4.cell(r_i, c_i, val if pd.notna(val) else "")
+                gastos_incluidos = True
+        except Exception as e_g:
+            print(f"Nota adjuntando gastos en modo solo balance: {e_g}")
+
+    wb.save(ruta_salida)
+
+    return {
+        "modo_solo_balance": True,
+        "ruta_guardada": ruta_salida,
+        "total_cuentas": len(cuentas),
+        "ing_41_bruto": ing_41_bruto,
+        "dev_4175_net": dev_4175_net,
+        "ing_op_netos": ing_op_netos,
+        "costo_61": costo_61,
+        "utilidad_bruta": utilidad_bruta,
+        "otros_ingresos_balance": otros_ing_tot_balance,
+        "otros_ingresos_auditado": otros_ing_auditado,
+        "liq_taller_total": float(tb_data.get("liq_taller_total", 0.0)),
+        "arriendo_uma": float(tb_data.get("arriendo_uma", 0.0)),
+        "gastos_51": gastos_51,
+        "gastos_52": gastos_52,
+        "gastos_53": gastos_53,
+        "total_gastos_5": total_gastos_5,
+        "utilidad_operacional": utilidad_operacional,
+        "utilidad_neta": utilidad_neta,
+        "gastos_incluidos": gastos_incluidos,
     }

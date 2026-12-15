@@ -109,70 +109,136 @@ class VentasWidget(QWidget):
         
     def init_ui(self):
         layout = QVBoxLayout()
-        layout.setContentsMargins(32, 28, 32, 28)
+        layout.setContentsMargins(32, 24, 32, 24)
         layout.setSpacing(0)
         
-        # Titulo
+        # Titulo + Botón Guía
+        hdr_row = QHBoxLayout()
+        hdr_left = QVBoxLayout()
+        hdr_left.setSpacing(2)
         title = QLabel("Conciliacion de Ventas")
         title.setObjectName("TitleLabel")
         subtitle = QLabel("Compara las facturas del ERP vs Token DIAN")
         subtitle.setObjectName("SubtitleLabel")
-        
-        layout.addWidget(title)
-        layout.addSpacing(2)
-        layout.addWidget(subtitle)
-        layout.addSpacing(16)
-        
-        # Seccion de Archivo Sistema
-        sis_layout = QHBoxLayout()
+        hdr_left.addWidget(title)
+        hdr_left.addWidget(subtitle)
+        hdr_row.addLayout(hdr_left)
+        hdr_row.addStretch()
+
+        self.guia_btn = QPushButton(" ℹ️ Guía: ¿Qué informe subir aquí? ")
+        self.guia_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.guia_btn.setStyleSheet(
+            "QPushButton { background-color: #162636; color: #38bdf8; border: 1px solid #26415c; "
+            "border-radius: 6px; font-size: 11px; font-weight: 600; padding: 6px 12px; }"
+            "QPushButton:hover { background-color: #1f364d; color: #ffffff; }"
+        )
+        self.guia_btn.setToolTip("Ver qué archivo exacto de Odoo/ERP y DIAN corresponde a cada espacio")
+        self.guia_btn.clicked.connect(self.mostrar_guia)
+        hdr_row.addWidget(self.guia_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        layout.addLayout(hdr_row)
+        layout.addSpacing(14)
+
+        # Tarjeta limpia de archivos (sin bordes heredados en QLabel)
+        self.input_card = QFrame()
+        self.input_card.setObjectName("InputCardVC")
+        self.input_card.setStyleSheet(
+            "QFrame#InputCardVC {"
+            "  background-color: #111d29;"
+            "  border: 1px solid #1e3246;"
+            "  border-radius: 12px;"
+            "}"
+            "QFrame#InputCardVC QLabel {"
+            "  border: none;"
+            "  background: transparent;"
+            "}"
+        )
+        self.input_card_layout = QVBoxLayout(self.input_card)
+        self.input_card_layout.setContentsMargins(20, 16, 20, 16)
+        self.input_card_layout.setSpacing(10)
+
+        self._hint_style = "color: #94a3b8; font-size: 11px; padding-left: 4px; padding-top: 1px; padding-bottom: 2px;"
+        self._hint_req_style = "color: #38bdf8; font-size: 11px; padding-left: 4px; padding-top: 1px; padding-bottom: 2px;"
+
+        # 1. Archivo Sistema
+        blk_sis = QVBoxLayout(); blk_sis.setContentsMargins(0, 0, 0, 0); blk_sis.setSpacing(4)
+        sis_layout = QHBoxLayout(); sis_layout.setSpacing(10)
         self.sis_btn = QPushButton(" Cargar Excel Sistema ")
         self.sis_btn.setProperty("class", "SecondaryButton")
-        self.sis_btn.setMinimumHeight(42)
+        self.sis_btn.setMinimumHeight(38)
+        self.sis_btn.setMinimumWidth(210)
+        self.sis_btn.setToolTip("Sube el Excel de Ventas y Notas exportado desde Odoo / ERP (obligatorio para cruzar).")
         self.sis_btn.clicked.connect(self.cargar_sistema)
         
         self.sis_path = QLineEdit()
         self.sis_path.setReadOnly(True)
-        self.sis_path.setPlaceholderText("Ruta del archivo VENTAS & NOTAS.xlsx...")
-        self.sis_path.setMinimumHeight(42)
+        self.sis_path.setPlaceholderText("Ruta del archivo VENTAS & NOTAS.xlsx (Odoo / ERP)...")
+        self.sis_path.setMinimumHeight(38)
+        self.sis_path.setToolTip(self.sis_btn.toolTip())
         
         sis_layout.addWidget(self.sis_path)
         sis_layout.addWidget(self.sis_btn)
+        blk_sis.addLayout(sis_layout)
+        self.lbl_hint_sis = QLabel("📌 Sube aquí (Obligatorio): Excel de Ventas y Notas exportado de Odoo / ERP ('VENTAS & NOTAS.xlsx' o Asiento Contable de Ventas).")
+        self.lbl_hint_sis.setStyleSheet(self._hint_req_style)
+        self.lbl_hint_sis.setWordWrap(True)
+        self.lbl_hint_sis.setMinimumHeight(18)
+        blk_sis.addWidget(self.lbl_hint_sis)
+        self.input_card_layout.addLayout(blk_sis)
         
-        # Seccion de Archivo DIAN
-        dian_layout = QHBoxLayout()
+        # 2. Archivo DIAN
+        blk_dian = QVBoxLayout(); blk_dian.setContentsMargins(0, 0, 0, 0); blk_dian.setSpacing(4)
+        dian_layout = QHBoxLayout(); dian_layout.setSpacing(10)
         self.dian_btn = QPushButton(" Cargar Excel DIAN ")
         self.dian_btn.setProperty("class", "SecondaryButton")
-        self.dian_btn.setMinimumHeight(42)
+        self.dian_btn.setMinimumHeight(38)
+        self.dian_btn.setMinimumWidth(210)
+        self.dian_btn.setToolTip("Sube el Excel oficial de documentos EMITIDOS descargado desde el portal DIAN (Token DIAN).")
         self.dian_btn.clicked.connect(self.cargar_dian)
         
         self.dian_path = QLineEdit()
         self.dian_path.setReadOnly(True)
-        self.dian_path.setPlaceholderText("Ruta del archivo TOKEN DIAN.xlsx...")
-        self.dian_path.setMinimumHeight(42)
+        self.dian_path.setPlaceholderText("Ruta del archivo TOKEN DIAN.xlsx (Emitidos)...")
+        self.dian_path.setMinimumHeight(38)
+        self.dian_path.setToolTip(self.dian_btn.toolTip())
         
         dian_layout.addWidget(self.dian_path)
         dian_layout.addWidget(self.dian_btn)
+        blk_dian.addLayout(dian_layout)
+        self.lbl_hint_dian = QLabel("📌 Sube aquí (Obligatorio): Listado Excel oficial de documentos EMITIDOS descargado con el Token DIAN ('TOKEN DIAN.xlsx').")
+        self.lbl_hint_dian.setStyleSheet(self._hint_req_style)
+        self.lbl_hint_dian.setWordWrap(True)
+        self.lbl_hint_dian.setMinimumHeight(18)
+        blk_dian.addWidget(self.lbl_hint_dian)
+        self.input_card_layout.addLayout(blk_dian)
 
-        # Seccion de Detalle DIAN (Opcional)
-        dian_det_layout = QHBoxLayout()
+        # 3. Detalle DIAN (Opcional)
+        blk_det = QVBoxLayout(); blk_det.setContentsMargins(0, 0, 0, 0); blk_det.setSpacing(4)
+        dian_det_layout = QHBoxLayout(); dian_det_layout.setSpacing(10)
         self.dian_det_btn = QPushButton(" Cargar Detalle DIAN (Opcional) ")
         self.dian_det_btn.setProperty("class", "SecondaryButton")
-        self.dian_det_btn.setMinimumHeight(42)
+        self.dian_det_btn.setMinimumHeight(38)
+        self.dian_det_btn.setMinimumWidth(210)
+        self.dian_det_btn.setToolTip("Opcional: Sube 'Resumen_Facturas_Completo.xlsx' solo si necesitas cruzar y comparar el rubro de transporte.")
         self.dian_det_btn.clicked.connect(self.cargar_dian_detalle)
         
         self.dian_det_path = QLineEdit()
         self.dian_det_path.setReadOnly(True)
-        self.dian_det_path.setPlaceholderText("Para comparar transporte (Resumen_Facturas_Completo.xlsx)...")
-        self.dian_det_path.setMinimumHeight(42)
+        self.dian_det_path.setPlaceholderText("Para comparar transporte (Resumen_Facturas_Completo.xlsx — Opcional)...")
+        self.dian_det_path.setMinimumHeight(38)
+        self.dian_det_path.setToolTip(self.dian_det_btn.toolTip())
         
         dian_det_layout.addWidget(self.dian_det_path)
         dian_det_layout.addWidget(self.dian_det_btn)
-        
-        layout.addLayout(sis_layout)
-        layout.addSpacing(8)
-        layout.addLayout(dian_layout)
-        layout.addSpacing(8)
-        layout.addLayout(dian_det_layout)
+        blk_det.addLayout(dian_det_layout)
+        self.lbl_hint_dian_det = QLabel("📌 Sube aquí (Opcional): Consolidado detallado DIAN ('Resumen_Facturas_Completo.xlsx') únicamente si deseas comparar transporte/fletes.")
+        self.lbl_hint_dian_det.setStyleSheet(self._hint_style)
+        self.lbl_hint_dian_det.setWordWrap(True)
+        self.lbl_hint_dian_det.setMinimumHeight(18)
+        blk_det.addWidget(self.lbl_hint_dian_det)
+        self.input_card_layout.addLayout(blk_det)
+
+        layout.addWidget(self.input_card)
         
         # Botones Procesar y Limpiar
         layout.addSpacing(14)
@@ -182,15 +248,16 @@ class VentasWidget(QWidget):
 
         self.procesar_btn = QPushButton("Procesar y Generar Reporte")
         self.procesar_btn.setProperty("class", "PrimaryButton")
-        self.procesar_btn.setMinimumHeight(48)
-        self.procesar_btn.setFont(QFont("Segoe UI", 13, QFont.Weight.DemiBold))
+        self.procesar_btn.setMinimumHeight(46)
+        self.procesar_btn.setFont(QFont("Segoe UI", 12, QFont.Weight.DemiBold))
+        self.procesar_btn.setToolTip("Cruza el archivo del Sistema vs el Excel DIAN y genera el reporte de conciliación con diferencias y cuadres.")
         self.procesar_btn.clicked.connect(self.procesar)
         self.procesar_btn.setEnabled(False)
 
         self.limpiar_btn = QPushButton("  🧹 Limpiar Todo  ")
         self.limpiar_btn.setProperty("class", "DangerButton")
-        self.limpiar_btn.setMinimumHeight(48)
-        self.limpiar_btn.setFont(QFont("Segoe UI", 12, QFont.Weight.DemiBold))
+        self.limpiar_btn.setMinimumHeight(46)
+        self.limpiar_btn.setFont(QFont("Segoe UI", 11, QFont.Weight.DemiBold))
         self.limpiar_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.limpiar_btn.setToolTip("Limpiar todas las rutas cargadas y resultados para empezar de cero")
         self.limpiar_btn.clicked.connect(self.limpiar_todo)
@@ -200,7 +267,7 @@ class VentasWidget(QWidget):
         btn_box.addStretch()
 
         layout.addLayout(btn_box)
-        layout.addSpacing(14)
+        layout.addSpacing(12)
 
         # Resultados
         self.result_text = QTextEdit()
@@ -211,6 +278,20 @@ class VentasWidget(QWidget):
         layout.addWidget(self.result_text)
         
         self.setLayout(layout)
+
+    def mostrar_guia(self):
+        QMessageBox.information(
+            self,
+            "Guía — Conciliación de Ventas",
+            "📋 ¿QUÉ ARCHIVOS SUBIR EN CONCILIACIÓN DE VENTAS?\n\n"
+            "1. Cargar Excel Sistema (Obligatorio):\n"
+            "   • Archivo de Ventas y Notas exportado de Odoo / ERP ('VENTAS & NOTAS.xlsx' o Asiento Contable de Ventas).\n\n"
+            "2. Cargar Excel DIAN (Obligatorio):\n"
+            "   • Listado Excel oficial de documentos EMITIDOS descargado con el Token DIAN.\n\n"
+            "3. Cargar Detalle DIAN (Opcional):\n"
+            "   • Archivo 'Resumen_Facturas_Completo.xlsx' — solo si deseas comparar el rubro de transporte.\n\n"
+            "⚡ Al tener los 2 archivos obligatorios, se activa 'Procesar y Generar Reporte' para cruzar facturas, detectar diferencias y generar el Excel."
+        )
         
     def validar_botones(self):
         if self.ruta_sistema and self.ruta_dian:
@@ -293,30 +374,64 @@ class ComprasWidget(VentasWidget):
         if subtitle: subtitle.setText("Compara las Facturas Recibidas en ERP vs Token DIAN (Recibidos)")
         
         self.ruta_referencias = None
-        
-        # Ocultar detalle DIAN (es de ventas)
+
+        # Actualizar textos y notas específicas para Compras
+        self.sis_path.setPlaceholderText("Ruta del archivo de Compras / Facturas de Proveedores (Odoo / ERP)...")
+        self.sis_btn.setToolTip("Sube el Excel de Compras / Facturas de Proveedores exportado de Odoo o tu ERP (obligatorio).")
+        self.sis_path.setToolTip(self.sis_btn.toolTip())
+        self.lbl_hint_sis.setText("📌 Sube aquí (Obligatorio): Excel de Compras / Facturas de Proveedores exportado de Odoo o ERP (con facturas y notas de compra).")
+
+        self.dian_path.setPlaceholderText("Ruta del archivo TOKEN DIAN (Documentos Recibidos)...")
+        self.dian_btn.setToolTip("Sube el Excel oficial de documentos RECIBIDOS descargado desde el portal DIAN (Token DIAN).")
+        self.dian_path.setToolTip(self.dian_btn.toolTip())
+        self.lbl_hint_dian.setText("📌 Sube aquí (Obligatorio): Listado Excel oficial de documentos RECIBIDOS descargado con el Token DIAN.")
+        self.procesar_btn.setToolTip("Cruza las Compras del Sistema vs Documentos Recibidos DIAN y genera el reporte de conciliación de compras.")
+
+        # Ocultar detalle DIAN (es exclusivo de ventas)
         self.dian_det_btn.setVisible(False)
         self.dian_det_path.setVisible(False)
+        self.lbl_hint_dian_det.setVisible(False)
         
-        # Crear UI para Referencias
-        ref_layout = QHBoxLayout()
+        # Crear UI para Referencias dentro de la misma tarjeta con su nota clara
+        blk_ref = QVBoxLayout(); blk_ref.setContentsMargins(0, 0, 0, 0); blk_ref.setSpacing(4)
+        ref_layout = QHBoxLayout(); ref_layout.setSpacing(10)
         self.ref_btn = QPushButton(" Cargar Excel Referencias (Odoo) ")
         self.ref_btn.setProperty("class", "SecondaryButton")
-        self.ref_btn.setMinimumHeight(42)
+        self.ref_btn.setMinimumHeight(38)
+        self.ref_btn.setMinimumWidth(210)
+        self.ref_btn.setToolTip("Opcional: Sube el archivo de Referencias / Asientos de Odoo para asociar automáticamente Referencia y Centro de Costo.")
         self.ref_btn.clicked.connect(self.cargar_referencias)
         
         self.ref_path = QLineEdit()
         self.ref_path.setReadOnly(True)
         self.ref_path.setPlaceholderText("Para asociar Referencia y Centro de Costo (Opcional)...")
-        self.ref_path.setMinimumHeight(42)
+        self.ref_path.setMinimumHeight(38)
+        self.ref_path.setToolTip(self.ref_btn.toolTip())
         
         ref_layout.addWidget(self.ref_path)
         ref_layout.addWidget(self.ref_btn)
+        blk_ref.addLayout(ref_layout)
+        self.lbl_hint_ref = QLabel("📌 Sube aquí (Opcional): Excel de Referencias de Odoo — sirve para asociar Referencia y Centro de Costo en el reporte de compras.")
+        self.lbl_hint_ref.setStyleSheet(self._hint_style)
+        self.lbl_hint_ref.setWordWrap(True)
+        self.lbl_hint_ref.setMinimumHeight(18)
+        blk_ref.addWidget(self.lbl_hint_ref)
         
-        # Insertar justo antes del boton procesar
-        layout = self.layout()
-        layout.insertLayout(5, ref_layout)
-        layout.insertSpacing(5, 8)
+        self.input_card_layout.addLayout(blk_ref)
+
+    def mostrar_guia(self):
+        QMessageBox.information(
+            self,
+            "Guía — Conciliación de Compras / Gastos",
+            "📋 ¿QUÉ ARCHIVOS SUBIR EN CONCILIACIÓN DE COMPRAS?\n\n"
+            "1. Cargar Excel Sistema (Obligatorio):\n"
+            "   • Excel de Compras / Facturas de Proveedores exportado desde Odoo / ERP.\n\n"
+            "2. Cargar Excel DIAN (Obligatorio):\n"
+            "   • Listado Excel oficial de documentos RECIBIDOS descargado con el Token DIAN.\n\n"
+            "3. Cargar Excel Referencias Odoo (Opcional):\n"
+            "   • Exportación de Referencias / Productos de Odoo para asociar Referencia y Centro de Costo automáticamente.\n\n"
+            "⚡ Al cargar los 2 archivos obligatorios, se activa 'Procesar y Generar Reporte' para conciliar compras vs DIAN."
+        )
         
     def cargar_referencias(self):
         file, _ = QFileDialog.getOpenFileName(self, "Seleccionar archivo de Referencias", "", "Excel Files (*.xls *.xlsx)")
