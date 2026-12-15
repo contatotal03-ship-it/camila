@@ -16,14 +16,38 @@ except Exception:
     pass
 
 GITHUB_REPO = "contatotal03-ship-it/camila"
-AUTH_TOKEN = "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"
+AUTH_TOKEN = ""
 BASE_DIR = Path(__file__).parent.resolve()
 
+def get_auth_token():
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if token:
+        return token
+    try:
+        p = subprocess.Popen(
+            ["git", "credential", "fill"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        out, _ = p.communicate(input="protocol=https\nhost=github.com\n\n", timeout=8)
+        for line in out.splitlines():
+            if line.startswith("password="):
+                pwd = line.split("=", 1)[1].strip()
+                if pwd:
+                    return pwd
+    except Exception:
+        pass
+    return AUTH_TOKEN
+
 def get_headers(accept="application/vnd.github+json", content_type=None):
+    token = get_auth_token()
     headers = {
         "User-Agent": "Camila-ReleasePublisher",
         "Accept": accept,
-        "Authorization": f"Bearer {AUTH_TOKEN}"
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28"
     }
     if content_type:
         headers["Content-Type"] = content_type
@@ -266,9 +290,15 @@ def sync_git_and_version(version, notes):
     save_version_json(v_data)
     
     repo_root = BASE_DIR.parent.parent
-    subprocess.run(["git", "add", "."], cwd=str(repo_root))
+    subprocess.run([
+        "git", "add",
+        "VENTAS Y NOTAS/Conciliador/version.json",
+        "VENTAS Y NOTAS/Conciliador/core",
+        "VENTAS Y NOTAS/Conciliador/ui",
+        "VENTAS Y NOTAS/Conciliador/publicar_release.py"
+    ], cwd=str(repo_root), check=True)
     subprocess.run(["git", "commit", "-m", f"Release v{version} - {notes.splitlines()[0] if notes else 'Actualizacion'}"], cwd=str(repo_root))
-    subprocess.run(["git", "push", "origin", "main"], cwd=str(repo_root))
+    subprocess.run(["git", "push", "origin", "main"], cwd=str(repo_root), check=True)
     print("[OK] version.json y cambios sincronizados en GitHub.")
 
 def main():

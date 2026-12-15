@@ -84,8 +84,8 @@ class ConfigVendedoresDialog(QDialog):
     """Diálogo modal para configurar qué vendedores pertenecen a Repuestos y a Vehículos Jaime en tiempo real."""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Configuración de Vendedores Especiales")
-        self.setMinimumSize(700, 530)
+        self.setWindowTitle("Configuración de Reglas (Vendedores y Cuentas de Gastos)")
+        self.setMinimumSize(1020, 560)
         self.setStyleSheet("""
             QDialog {
                 background-color: #0b131b;
@@ -171,18 +171,18 @@ class ConfigVendedoresDialog(QDialog):
         layout.setContentsMargins(22, 20, 22, 20)
         layout.setSpacing(14)
 
-        header_lbl = QLabel("⚙️ Reglas de Clasificación de Vendedores en Tiempo Real")
+        header_lbl = QLabel("⚙️ Reglas de Clasificación de Vendedores y Exclusión de Cuentas")
         header_lbl.setStyleSheet("font-size: 15px; font-weight: bold; color: #38bdf8;")
         sub_lbl = QLabel(
-            "Configura qué vendedores se agrupan en las columnas exclusivas de 'REPUESTOS' o 'VEHÍCULOS JAIME'.\n"
-            "Todos los cambios se aplican de inmediato en los informes por Centro de Costo (Sede)."
+            "Configura qué vendedores se agrupan en REPUESTOS o VEHÍCULOS JAIME, y qué cuentas PUC (Clase 5)\n"
+            "se excluyen dinámicamente de la hoja 'Gastos por Centro Costo' (ejemplo: 53152001 - Impuestos Asumidos)."
         )
         sub_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
         sub_lbl.setWordWrap(True)
         layout.addWidget(header_lbl)
         layout.addWidget(sub_lbl)
 
-        # Contenedor de dos columnas
+        # Contenedor de tres columnas
         cols_layout = QHBoxLayout()
         cols_layout.setSpacing(16)
 
@@ -230,12 +230,34 @@ class ConfigVendedoresDialog(QDialog):
         jaime_layout.addWidget(btn_del_jaime)
         cols_layout.addWidget(grp_jaime)
 
+        # Columna 3: CUENTAS EXCLUIDAS DE GASTOS
+        grp_gastos = QGroupBox("🚫 Excluir de 'Gastos por CC'")
+        gastos_layout = QVBoxLayout(grp_gastos)
+        self.list_gastos = QListWidget()
+        gastos_layout.addWidget(self.list_gastos)
+
+        add_gastos_layout = QHBoxLayout()
+        self.txt_gastos = QLineEdit()
+        self.txt_gastos.setPlaceholderText("Cuenta PUC (ej: 53152001)...")
+        btn_add_gastos = QPushButton("➕ Agregar")
+        btn_add_gastos.clicked.connect(self.agregar_cuenta_gasto)
+        self.txt_gastos.returnPressed.connect(self.agregar_cuenta_gasto)
+        add_gastos_layout.addWidget(self.txt_gastos)
+        add_gastos_layout.addWidget(btn_add_gastos)
+        gastos_layout.addLayout(add_gastos_layout)
+
+        btn_del_gastos = QPushButton("🗑️ Eliminar Seleccionado")
+        btn_del_gastos.setObjectName("btnEliminar")
+        btn_del_gastos.clicked.connect(lambda: self.eliminar_item(self.list_gastos))
+        gastos_layout.addWidget(btn_del_gastos)
+        cols_layout.addWidget(grp_gastos)
+
         layout.addLayout(cols_layout)
 
         # Botonera Inferior
         bottom_layout = QHBoxLayout()
         btn_reset = QPushButton("🔄 Restaurar Predeterminados")
-        btn_reset.setToolTip("Restaurar lista por defecto (Mailyn y Liliana en Repuestos; Jaime Orozco en Vehículos Jaime)")
+        btn_reset.setToolTip("Restaurar lista por defecto (Mailyn y Liliana en Repuestos; Jaime Orozco en Vehículos Jaime; 53152001 en Gastos Excluidos)")
         btn_reset.clicked.connect(self.restaurar_defaults)
         bottom_layout.addWidget(btn_reset)
 
@@ -262,6 +284,10 @@ class ConfigVendedoresDialog(QDialog):
         for v in cfg.get("vendedores_vehiculos_jaime", []):
             self.list_jaime.addItem(v.strip().upper())
 
+        self.list_gastos.clear()
+        for c in cfg.get("cuentas_excluidas_gastos", ["53152001"]):
+            self.list_gastos.addItem(str(c).strip())
+
     def agregar_repuesto(self):
         nom = self.txt_rep.text().strip().upper()
         if nom:
@@ -278,6 +304,20 @@ class ConfigVendedoresDialog(QDialog):
                 self.list_jaime.addItem(nom)
             self.txt_jaime.clear()
 
+    def agregar_cuenta_gasto(self):
+        c_code = self.txt_gastos.text().strip()
+        if c_code:
+            if c_code == "53052001":
+                QMessageBox.warning(
+                    self, "Cuenta Protegida",
+                    "La cuenta 53052001 (Intereses de Deuda) es indispensable para el cálculo del Estado de Resultados y no puede ser excluida."
+                )
+                return
+            items = [self.list_gastos.item(i).text().strip() for i in range(self.list_gastos.count())]
+            if c_code not in items:
+                self.list_gastos.addItem(c_code)
+            self.txt_gastos.clear()
+
     def eliminar_item(self, list_widget):
         for item in list_widget.selectedItems():
             list_widget.takeItem(list_widget.row(item))
@@ -285,9 +325,10 @@ class ConfigVendedoresDialog(QDialog):
     def restaurar_defaults(self):
         res = QMessageBox.question(
             self, "Confirmar restauración",
-            "¿Desea restaurar los vendedores predeterminados?\n\n"
+            "¿Desea restaurar los valores predeterminados?\n\n"
             "• Repuestos: MAILYN YORGELY CONTRERAS CARDENAS, LILIANA DEL PILAR MENDOZA GUEVARA\n"
-            "• Vehículos Jaime: JAIME EDUARDO  OROZCO CHAVARRO",
+            "• Vehículos Jaime: JAIME EDUARDO  OROZCO CHAVARRO\n"
+            "• Cuentas Excluidas: 53152001",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if res == QMessageBox.StandardButton.Yes:
@@ -298,18 +339,23 @@ class ConfigVendedoresDialog(QDialog):
             self.list_jaime.clear()
             self.list_jaime.addItem("JAIME EDUARDO  OROZCO CHAVARRO")
 
+            self.list_gastos.clear()
+            self.list_gastos.addItem("53152001")
+
     def guardar(self):
         reps = [self.list_rep.item(i).text().strip().upper() for i in range(self.list_rep.count()) if self.list_rep.item(i).text().strip()]
         jaimes = [self.list_jaime.item(i).text().strip().upper() for i in range(self.list_jaime.count()) if self.list_jaime.item(i).text().strip()]
+        c_gastos = [self.list_gastos.item(i).text().strip() for i in range(self.list_gastos.count()) if self.list_gastos.item(i).text().strip()]
 
         nueva_cfg = {
             "vendedores_repuestos": reps,
-            "vendedores_vehiculos_jaime": jaimes
+            "vendedores_vehiculos_jaime": jaimes,
+            "cuentas_excluidas_gastos": c_gastos
         }
         if guardar_config_vendedores(nueva_cfg):
             QMessageBox.information(
                 self, "Configuración Guardada",
-                "Las reglas de clasificación de vendedores se han guardado y aplicado correctamente."
+                "Las reglas de vendedores y cuentas excluidas de gastos se han guardado y aplicado correctamente."
             )
             self.accept()
         else:
@@ -889,12 +935,12 @@ class VendedoresWidget(QWidget):
         self.procesar_ventas_btn.clicked.connect(self.procesar_ventas)
         self.procesar_ventas_btn.setEnabled(False)
 
-        self.config_btn = QPushButton("   ⚙️ Reglas Vendedores (Repuestos / Jaime)   ")
+        self.config_btn = QPushButton("   ⚙️ Reglas (Vendedores y Cuentas Gastos)   ")
         self.config_btn.setProperty("class", "SecondaryButton")
         self.config_btn.setMinimumHeight(48)
         self.config_btn.setFont(QFont("Segoe UI", 11, QFont.Weight.DemiBold))
         self.config_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.config_btn.setToolTip("Configurar qué vendedores se asignan a Repuestos y cuáles a Vehículos Jaime en tiempo real")
+        self.config_btn.setToolTip("Configurar qué vendedores se asignan a Repuestos/Jaime y qué cuentas PUC excluir dinámicamente de Gastos por Centro de Costo")
         self.config_btn.clicked.connect(self.abrir_config_vendedores)
 
         self.procesar_nc_btn = QPushButton("   📄 Reporte Notas Crédito   ")
@@ -1280,6 +1326,7 @@ class VendedoresWidget(QWidget):
                 "  - Arriendo UMA (42354001 - Supermotos UMA)\n"
                 "  - Descuentos comerciales condicionados (42104001)\n"
                 "  - Ajuste al peso (42958101) y Sobrantes de caja (42955301)\n"
+                "  - Devoluciones Otros Ingresos (grupo 4275*: Débito - Crédito, restando del total)\n"
                 "  - Liquidación de Taller (Auteco y Autotécnica bajo 42354001)\n\n"
                 "• Se generará la hoja ejecutiva 'Otros Ingresos y Balance' con el Estado Integral de Ingresos "
                 "y la conciliación forense de diferencias."

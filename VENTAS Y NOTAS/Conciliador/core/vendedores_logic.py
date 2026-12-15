@@ -12,7 +12,7 @@ import json
 CONFIG_VENDEDORES_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "vendedores_config.json")
 
 def cargar_config_vendedores():
-    """Carga la configuración de vendedores especiales (Repuestos y Jaime) desde JSON."""
+    """Carga la configuración de vendedores especiales (Repuestos y Jaime) y cuentas excluidas de gastos desde JSON."""
     defaults = {
         "vendedores_repuestos": [
             "MAILYN YORGELY CONTRERAS CARDENAS",
@@ -20,6 +20,9 @@ def cargar_config_vendedores():
         ],
         "vendedores_vehiculos_jaime": [
             "JAIME EDUARDO  OROZCO CHAVARRO"
+        ],
+        "cuentas_excluidas_gastos": [
+            "53152001"
         ]
     }
     if os.path.exists(CONFIG_VENDEDORES_FILE):
@@ -28,7 +31,8 @@ def cargar_config_vendedores():
                 data = json.load(f)
                 return {
                     "vendedores_repuestos": data.get("vendedores_repuestos", defaults["vendedores_repuestos"]),
-                    "vendedores_vehiculos_jaime": data.get("vendedores_vehiculos_jaime", defaults["vendedores_vehiculos_jaime"])
+                    "vendedores_vehiculos_jaime": data.get("vendedores_vehiculos_jaime", defaults["vendedores_vehiculos_jaime"]),
+                    "cuentas_excluidas_gastos": data.get("cuentas_excluidas_gastos", defaults["cuentas_excluidas_gastos"])
                 }
         except Exception:
             pass
@@ -51,6 +55,7 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
     independientemente del nombre del archivo o nombre de la hoja.
     Extrae automáticamente:
       - Cuentas PUC de Otros Ingresos (4180, 4210, 4225, 4235, 4295)
+      - Devoluciones de Otros Ingresos (grupo 4275*, ej. 42750102 / 42759501: Débito - Crédito, restando del total)
       - Liquidación de Taller (Auteco + Autotécnica bajo 42354001)
       - Arriendo UMA (Supermotos UMA bajo 42354001)
       - Devoluciones en ventas (cuentas 4175)
@@ -109,24 +114,58 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
 
         if c_code is not None and str(c_code).strip():
             code_str = str(c_code).strip()
-            current_account = code_str
-            cuentas[code_str] = {
-                "name": c_name,
-                "debit": deb,
-                "credit": cred,
-                "net": cred - deb,
-                "saldo_fin": s_fin,
-                "partners": {}
-            }
+            vat_val = str(ws.cell(row=r, column=col_map.get("vat", 3)).value or "").strip()
+            if code_str not in cuentas:
+                current_account = code_str
+                cuentas[code_str] = {
+                    "name": c_name,
+                    "debit": deb,
+                    "credit": cred,
+                    "net": cred - deb,
+                    "saldo_fin": s_fin,
+                    "partners": {}
+                }
+            elif c_name.startswith("Total "):
+                # Fila de total de la cuenta (formato Odoo con código repetido en col A):
+                # actualizar totales de la cuenta preservando los partners ya capturados.
+                current_account = code_str
+                cuentas[code_str]["debit"] = deb
+                cuentas[code_str]["credit"] = cred
+                cuentas[code_str]["net"] = cred - deb
+                cuentas[code_str]["saldo_fin"] = s_fin
+            elif c_name:
+                # Fila de tercero/partner con código de cuenta repetido en col A (ej. Nov 2026)
+                current_account = code_str
+                prev_p = cuentas[code_str]["partners"].get(c_name)
+                if prev_p is None:
+                    cuentas[code_str]["partners"][c_name] = {
+                        "vat": vat_val,
+                        "debit": deb,
+                        "credit": cred,
+                        "net": cred - deb,
+                        "saldo_fin": s_fin
+                    }
+                else:
+                    prev_p["debit"] += deb
+                    prev_p["credit"] += cred
+                    prev_p["net"] += (cred - deb)
+                    prev_p["saldo_fin"] += s_fin
         elif current_account and c_name and not c_name.startswith("Total "):
             vat_val = str(ws.cell(row=r, column=col_map.get("vat", 3)).value or "").strip()
-            cuentas[current_account]["partners"][c_name] = {
-                "vat": vat_val,
-                "debit": deb,
-                "credit": cred,
-                "net": cred - deb,
-                "saldo_fin": s_fin
-            }
+            prev_p = cuentas[current_account]["partners"].get(c_name)
+            if prev_p is None:
+                cuentas[current_account]["partners"][c_name] = {
+                    "vat": vat_val,
+                    "debit": deb,
+                    "credit": cred,
+                    "net": cred - deb,
+                    "saldo_fin": s_fin
+                }
+            else:
+                prev_p["debit"] += deb
+                prev_p["credit"] += cred
+                prev_p["net"] += (cred - deb)
+                prev_p["saldo_fin"] += s_fin
 
     def get_cred(code):
         return cuentas.get(code, {}).get("credit", 0.0)
@@ -207,6 +246,42 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
     if aprovechamientos != 0 or aprovechamientos_cred != 0 or aprovechamientos_deb != 0:
         otros_ingresos.append({"concepto": "Aprovechamientos", "cuentas": "42950501", "debito": aprovechamientos_deb, "credito": aprovechamientos_cred, "valor": aprovechamientos, "detalle": "Aprovechamientos extraordinarios (Crédito - Débito)"})
 
+    # Devoluciones en Otros Ingresos (Grupo 4275*, ej. 42750102 / 42759501):
+    # Naturaleza débito -> Débito menos Crédito, restando del Total Otros Ingresos.
+    c_4275_keys = [k for k in cuentas.keys() if k.startswith("4275")]
+    leaf_4275 = []
+    for k in c_4275_keys:
+        is_parent = any(other != k and other.startswith(k) for other in c_4275_keys)
+        if not is_parent or len(k) >= 8:
+            leaf_4275.append(k)
+
+    dev_4275_deb = 0.0
+    dev_4275_cred = 0.0
+    dev_4275_cuentas = []
+    for k in sorted(leaf_4275):
+        v_4275 = cuentas[k]
+        deb_k = float(v_4275.get("debit", 0.0))
+        cred_k = float(v_4275.get("credit", 0.0))
+        if deb_k != 0.0 or cred_k != 0.0:
+            net_deb_menos_cred = deb_k - cred_k
+            nm_k = str(v_4275.get("name", "")).strip()
+            concepto_k = f"(-) Devolución Otros Ingresos ({nm_k})" if nm_k else f"(-) Devolución Otros Ingresos ({k})"
+            otros_ingresos.append({
+                "concepto": concepto_k,
+                "cuentas": k,
+                "debito": deb_k,
+                "credito": cred_k,
+                "valor": -net_deb_menos_cred,
+                "naturaleza_debito": True,
+                "debito_menos_credito": net_deb_menos_cred,
+                "detalle": f"Devolución Cta {k}: Débito - Crédito = ${net_deb_menos_cred:,.2f} (resta del Total Otros Ingresos)"
+            })
+            dev_4275_deb += deb_k
+            dev_4275_cred += cred_k
+            dev_4275_cuentas.append({"cuenta": k, "nombre": nm_k, "debito": deb_k, "credito": cred_k, "valor_dev": net_deb_menos_cred})
+
+    dev_4275_net = dev_4275_deb - dev_4275_cred
+
     total_otros_ingresos = sum(item["valor"] for item in otros_ingresos)
     liq_taller_total = liq_auteco + liq_autotecnica
     dev_4175_deb = sum(v.get("debit", 0.0) for k, v in cuentas.items() if k.startswith("4175"))
@@ -277,6 +352,10 @@ def leer_trial_balance_odoo(ruta_tb, client_to_cc=None):
         "dev_4175_deb": dev_4175_deb,
         "dev_4175_cred": dev_4175_cred,
         "dev_4175_net": dev_4175_net,
+        "dev_4275_deb": dev_4275_deb,
+        "dev_4275_cred": dev_4275_cred,
+        "dev_4275_net": dev_4275_net,
+        "dev_4275_cuentas": dev_4275_cuentas,
         "costo_total_61": costo_total_61,
         "costo_61_deb": costo_61_deb,
         "costo_61_cred": costo_61_cred,
@@ -2304,17 +2383,17 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
     # Card 3: F-H (width 37: columnas 6, 7, 8 completas para cero recortes)
     # Card 4: I-J (width 32)
     # Card 5: K-L (width 42)
-    val_fn = "=E20"
-    val_cv = "=E21"
-    val_ub = "=E22"
-    val_oi = "=E23"
-    val_gt = "=E24"
+    val_fn = "=E24"
+    val_cv = "=E25"
+    val_ub = "=E26"
+    val_oi = "=E27"
+    val_gt = "=E28"
 
     kpis = [
         (2, 3, "FACTURACIÓN NETA", val_fn, "Facturas - Notas Crédito + ND", C_NAVY_DARK, med_navy),
         (4, 5, "(-) COSTO DE VENTAS (61)", val_cv, "Débito - Crédito Grupo 61", C_AMBER, med_amber),
-        (6, 8, "(=) UTILIDAD BRUTA OPERACIONAL", val_ub, "16.1% Margen Bruto Operacional", C_GREEN, med_green),
-        (9, 10, "(+) OTROS INGRESOS (BALANCE)", val_oi, "Cesantías, Comisiones, Intereses", C_GREEN, med_green),
+        (6, 8, "(=) UTILIDAD BRUTA OPERACIONAL", val_ub, '=TEXT(IFERROR(F6/B6,0),"0.0%")&" Margen Bruto Operacional"', C_GREEN, med_green),
+        (9, 10, "(+) OTROS INGRESOS (BALANCE)", val_oi, "Cesantías, Comisiones, Intereses, 4275", C_GREEN, med_green),
         (11, 12, "(=) RESULTADO CONSOLIDADO", val_gt, "Utilidad Bruta + Otros Ingresos", C_NAVY_DARK, med_navy),
     ]
 
@@ -2350,47 +2429,89 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
                     bottom=thin_card if r == 7 else Side(border_style=None)
                 )
 
+    # Separador entre fila 1 y fila 2 de tarjetas KPI
+    ws.row_dimensions[8].height = 8
+
+    # 2B. TARJETAS KPI ADICIONALES: INGRESOS REALES 4135 VS COSTO GRUPO 61 (Filas 9 a 11)
+    kpis_reales_4135 = [
+        (2, 3, "INGRESOS REALES (4135)", "=SUM(E16:E18)", "Vehículos Generales + Jaime + Repuestos (4135)", C_NAVY_MED, med_blue),
+        (4, 5, "(-) COSTO DE VENTAS (61)", "=D6", "Débito - Crédito Grupo 61", C_AMBER, med_amber),
+        (6, 8, "(=) UTILIDAD BRUTA REAL (4135 - 61)", "=B10-D10", '=TEXT(IFERROR(F10/B10,0),"0.0%")&" Margen Bruto Real (4135)"', C_GREEN, med_green),
+    ]
+
+    ws.row_dimensions[9].height = 17
+    ws.row_dimensions[10].height = 28
+    ws.row_dimensions[11].height = 17
+
+    for c_s, c_e, title, val_form, subtext, col_n, top_border_style in kpis_reales_4135:
+        ws.merge_cells(start_row=9, start_column=c_s, end_row=9, end_column=c_e)
+        ws.merge_cells(start_row=10, start_column=c_s, end_row=10, end_column=c_e)
+        ws.merge_cells(start_row=11, start_column=c_s, end_row=11, end_column=c_e)
+
+        c_t = ws.cell(9, c_s, title)
+        c_t.font = f_kpi_title; c_t.alignment = a_center
+
+        c_v = ws.cell(10, c_s, val_form)
+        c_v.font = Font(name=FONT_NAME, size=15, bold=True, color=col_n)
+        c_v.alignment = a_center
+        if str(val_form).startswith("="):
+            c_v.number_format = NF_CURR
+
+        c_s_txt = ws.cell(11, c_s, subtext)
+        c_s_txt.font = f_kpi_sub; c_s_txt.alignment = a_center
+
+        for r in range(9, 12):
+            for col_i in range(c_s, c_e + 1):
+                cell = ws.cell(r, col_i)
+                cell.fill = fill_kpi
+                cell.border = Border(
+                    left=thin_card if col_i == c_s else Side(border_style=None),
+                    right=thin_card if col_i == c_e else Side(border_style=None),
+                    top=top_border_style if r == 9 else Side(border_style=None),
+                    bottom=thin_card if r == 11 else Side(border_style=None)
+                )
+
     # Espacio entre cards y tablas
-    ws.row_dimensions[8].height = 10
-    ws.row_dimensions[9].height = 10
+    ws.row_dimensions[12].height = 10
+    ws.row_dimensions[13].height = 10
 
     # 3. MÓDULOS DE CONTENIDO
-    ws.row_dimensions[10].height = 22
-    ws.merge_cells("B10:F10")
-    ws.cell(10, 2, "1. COMPOSICIÓN DE INGRESOS POR LÍNEA DE NEGOCIO").font = f_sec_title
-    ws.cell(10, 2).alignment = a_left
+    ws.row_dimensions[14].height = 22
+    ws.merge_cells("B14:F14")
+    ws.cell(14, 2, "1. COMPOSICIÓN DE INGRESOS POR LÍNEA DE NEGOCIO").font = f_sec_title
+    ws.cell(14, 2).alignment = a_left
 
-    ws.merge_cells("H10:L10")
-    ws.cell(10, 8, "2. PARTICIPACIÓN Y FACTURACIÓN NETA POR SEDE").font = f_sec_title
-    ws.cell(10, 8).alignment = a_left
+    ws.merge_cells("H14:L14")
+    ws.cell(14, 8, "2. PARTICIPACIÓN Y FACTURACIÓN NETA POR SEDE").font = f_sec_title
+    ws.cell(14, 8).alignment = a_left
 
     # Encabezados Módulo 1 (Líneas)
     m1_headers = ["Línea de Negocio / Concepto", "Cta Contable", "Tipo Operación", "Valor Mes", "Part."]
     for i, h in enumerate(m1_headers, 2):
-        c = ws.cell(11, i, h)
+        c = ws.cell(15, i, h)
         c.font = f_th; c.fill = fill_th; c.alignment = a_center; c.border = b_grid
-    ws.row_dimensions[11].height = 22
+    ws.row_dimensions[15].height = 22
 
     # Encabezados Módulo 2 (Sedes)
     m2_headers = ["Centro de Costo (Sede)", "Facturas", "Venta Bruta", "Notas Crédito", "Facturación Neta"]
     for i, h in enumerate(m2_headers, 8):
-        c = ws.cell(11, i, h)
+        c = ws.cell(15, i, h)
         c.font = f_th; c.fill = fill_th; c.alignment = a_center; c.border = b_grid
 
     val_nd_m1 = "='Otros Ingresos y Balance'!E16" if tb_data else 93000.0
     # Datos Módulo 1 (Líneas)
     m1_data = [
-        ("Vehículos Generales", 41350201, "Comercial", f"='Consolidado por Sede'!C{tot_sed_r}", "=E12/$E$20"),
-        ("Vehículos Jaime (Especial)", 41350201, "Comercial", f"='Consolidado por Sede'!D{tot_sed_r}", "=E13/$E$20"),
-        ("Repuestos", 41350601, "Comercial", f"='Consolidado por Sede'!E{tot_sed_r}", "=E14/$E$20"),
-        ("Transporte (Fletes 4145)", 41450501, "Comercial", f"='Consolidado por Sede'!F{tot_sed_r}", "=E15/$E$20"),
-        ("Liquidación Taller (Auteco)", 42354001, "Servicio Taller", f"='Consolidado por Sede'!G{tot_sed_r}", "=E16/$E$20"),
-        ("Arriendo Sede UMA", 42354001, "Arriendo", f"='Consolidado por Sede'!H{tot_sed_r}", "=E17/$E$20"),
-        ("(-) Devoluciones / Notas Crédito", "4175", "Devoluciones (DB)", f"='Consolidado por Sede'!L{tot_sed_r}", "=E18/$E$20"),
-        ("(+) Notas Débito (Ajustes 4175)", "4175", "Nota Débito (CR)", val_nd_m1, "=E19/$E$20"),
+        ("Vehículos Generales", 41350201, "Comercial", f"='Consolidado por Sede'!C{tot_sed_r}", "=E16/$E$24"),
+        ("Vehículos Jaime (Especial)", 41350201, "Comercial", f"='Consolidado por Sede'!D{tot_sed_r}", "=E17/$E$24"),
+        ("Repuestos", 41350601, "Comercial", f"='Consolidado por Sede'!E{tot_sed_r}", "=E18/$E$24"),
+        ("Transporte (Fletes 4145)", 41450501, "Comercial", f"='Consolidado por Sede'!F{tot_sed_r}", "=E19/$E$24"),
+        ("Liquidación Taller (Auteco)", 42354001, "Servicio Taller", f"='Consolidado por Sede'!G{tot_sed_r}", "=E20/$E$24"),
+        ("Arriendo Sede UMA", 42354001, "Arriendo", f"='Consolidado por Sede'!H{tot_sed_r}", "=E21/$E$24"),
+        ("(-) Devoluciones / Notas Crédito", "4175", "Devoluciones (DB)", f"='Consolidado por Sede'!L{tot_sed_r}", "=E22/$E$24"),
+        ("(+) Notas Débito (Ajustes 4175)", "4175", "Nota Débito (CR)", val_nd_m1, "=E23/$E$24"),
     ]
 
-    for idx, (lin, cta, tip, form_v, form_p) in enumerate(m1_data, 12):
+    for idx, (lin, cta, tip, form_v, form_p) in enumerate(m1_data, 16):
         r_fill = fill_zebra if idx % 2 == 0 else fill_white
         ws.cell(idx, 2, lin).font = f_td_bold if ("(-)" in lin or "(+)" in lin) else f_td
         ws.cell(idx, 2).alignment = a_left; ws.cell(idx, 2).fill = r_fill; ws.cell(idx, 2).border = b_grid
@@ -2414,77 +2535,77 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
         c_p.font = f_td; c_p.alignment = a_right; c_p.number_format = NF_PCT; c_p.fill = r_fill; c_p.border = b_grid
         ws.row_dimensions[idx].height = 20
 
-    # Subtotal Facturación Neta (Fila 20)
-    ws.cell(20, 2, "(=) TOTAL FACTURACIÓN NETA").font = f_total
-    ws.cell(20, 2).alignment = a_left; ws.cell(20, 2).fill = fill_tot; ws.cell(20, 2).border = b_grid
+    # Subtotal Facturación Neta (Fila 24)
+    ws.cell(24, 2, "(=) TOTAL FACTURACIÓN NETA").font = f_total
+    ws.cell(24, 2).alignment = a_left; ws.cell(24, 2).fill = fill_tot; ws.cell(24, 2).border = b_grid
     for col_i in range(3, 5):
-        c = ws.cell(20, col_i, "-"); c.font = f_total; c.alignment = a_center; c.fill = fill_tot; c.border = b_grid
+        c = ws.cell(24, col_i, "-"); c.font = f_total; c.alignment = a_center; c.fill = fill_tot; c.border = b_grid
 
-    c_s_net = ws.cell(20, 5, "=SUM(E12:E17)+E18+E19")
+    c_s_net = ws.cell(24, 5, "=SUM(E16:E21)+E22+E23")
     c_s_net.font = f_total; c_s_net.alignment = a_right; c_s_net.number_format = NF_CURR; c_s_net.fill = fill_tot; c_s_net.border = b_grid
 
-    c_s_pct = ws.cell(20, 6, 1.0)
+    c_s_pct = ws.cell(24, 6, 1.0)
     c_s_pct.font = f_total; c_s_pct.alignment = a_right; c_s_pct.number_format = NF_PCT; c_s_pct.fill = fill_tot; c_s_pct.border = b_grid
-    ws.row_dimensions[20].height = 22
+    ws.row_dimensions[24].height = 22
 
-    # Fila Costo de Ventas Grupo 61 (Fila 21)
-    ws.cell(21, 2, "(-) COSTO DE VENTAS (GRUPO 61)").font = f_td_bold
-    ws.cell(21, 2).alignment = a_left; ws.cell(21, 2).fill = fill_white; ws.cell(21, 2).border = b_grid
-    c_cta_cv = ws.cell(21, 3, "6135")
+    # Fila Costo de Ventas Grupo 61 (Fila 25)
+    ws.cell(25, 2, "(-) COSTO DE VENTAS (GRUPO 61)").font = f_td_bold
+    ws.cell(25, 2).alignment = a_left; ws.cell(25, 2).fill = fill_white; ws.cell(25, 2).border = b_grid
+    c_cta_cv = ws.cell(25, 3, "6135")
     c_cta_cv.font = f_td; c_cta_cv.alignment = a_center; c_cta_cv.fill = fill_white; c_cta_cv.border = b_grid; c_cta_cv.number_format = "@"
-    c_tip_cv = ws.cell(21, 4, "Costo Odoo")
+    c_tip_cv = ws.cell(25, 4, "Costo Odoo")
     c_tip_cv.font = f_td; c_tip_cv.alignment = a_center; c_tip_cv.fill = fill_white; c_tip_cv.border = b_grid
 
-    c_cv_v = ws.cell(21, 5, "='Otros Ingresos y Balance'!E18" if tb_data else 0.0)
+    c_cv_v = ws.cell(25, 5, "='Otros Ingresos y Balance'!E18" if tb_data else 0.0)
     c_cv_v.font = f_td_bold; c_cv_v.alignment = a_right; c_cv_v.number_format = NF_CURR; c_cv_v.fill = fill_white; c_cv_v.border = b_grid
 
-    c_cv_p = ws.cell(21, 6, "=E21/$E$20")
+    c_cv_p = ws.cell(25, 6, "=E25/$E$24")
     c_cv_p.font = f_td; c_cv_p.alignment = a_right; c_cv_p.number_format = NF_PCT; c_cv_p.fill = fill_white; c_cv_p.border = b_grid
-    ws.row_dimensions[21].height = 20
+    ws.row_dimensions[25].height = 20
 
-    # Fila Utilidad Bruta Operacional (Fila 22)
-    ws.cell(22, 2, "(=) UTILIDAD BRUTA OPERACIONAL").font = f_total
-    ws.cell(22, 2).alignment = a_left; ws.cell(22, 2).fill = fill_tot; ws.cell(22, 2).border = b_grid
+    # Fila Utilidad Bruta Operacional (Fila 26)
+    ws.cell(26, 2, "(=) UTILIDAD BRUTA OPERACIONAL").font = f_total
+    ws.cell(26, 2).alignment = a_left; ws.cell(26, 2).fill = fill_tot; ws.cell(26, 2).border = b_grid
     for col_i in range(3, 5):
-        c = ws.cell(22, col_i, "-"); c.font = f_total; c.alignment = a_center; c.fill = fill_tot; c.border = b_grid
+        c = ws.cell(26, col_i, "-"); c.font = f_total; c.alignment = a_center; c.fill = fill_tot; c.border = b_grid
 
-    c_ub_v = ws.cell(22, 5, "=E20-E21")
+    c_ub_v = ws.cell(26, 5, "=E24-E25")
     c_ub_v.font = f_total; c_ub_v.alignment = a_right; c_ub_v.number_format = NF_CURR; c_ub_v.fill = fill_tot; c_ub_v.border = b_grid
 
-    c_ub_p = ws.cell(22, 6, "=E22/$E$20")
+    c_ub_p = ws.cell(26, 6, "=E26/$E$24")
     c_ub_p.font = f_total; c_ub_p.alignment = a_right; c_ub_p.number_format = NF_PCT; c_ub_p.fill = fill_tot; c_ub_p.border = b_grid
-    ws.row_dimensions[22].height = 22
+    ws.row_dimensions[26].height = 22
 
-    # Fila Otros Ingresos (Fila 23)
-    ws.cell(23, 2, "(+) OTROS INGRESOS DEL BALANCE").font = f_td_bold
-    ws.cell(23, 2).alignment = a_left; ws.cell(23, 2).fill = fill_white; ws.cell(23, 2).border = b_grid
-    c_cta_oi = ws.cell(23, 3, "4180 / 42")
+    # Fila Otros Ingresos (Fila 27)
+    ws.cell(27, 2, "(+) OTROS INGRESOS DEL BALANCE").font = f_td_bold
+    ws.cell(27, 2).alignment = a_left; ws.cell(27, 2).fill = fill_white; ws.cell(27, 2).border = b_grid
+    c_cta_oi = ws.cell(27, 3, "4180 / 42")
     c_cta_oi.font = f_td; c_cta_oi.alignment = a_center; c_cta_oi.fill = fill_white; c_cta_oi.border = b_grid; c_cta_oi.number_format = "@"
-    c_tip_oi = ws.cell(23, 4, "No Operacional")
+    c_tip_oi = ws.cell(27, 4, "No Operacional")
     c_tip_oi.font = f_td; c_tip_oi.alignment = a_center; c_tip_oi.fill = fill_white; c_tip_oi.border = b_grid
 
-    c_oi_v = ws.cell(23, 5, "='Otros Ingresos y Balance'!E20" if tb_data else 0.0)
+    c_oi_v = ws.cell(27, 5, "='Otros Ingresos y Balance'!E20" if tb_data else 0.0)
     c_oi_v.font = f_td_bold; c_oi_v.alignment = a_right; c_oi_v.number_format = NF_CURR; c_oi_v.fill = fill_white; c_oi_v.border = b_grid
 
-    c_oi_p = ws.cell(23, 6, "=E23/$E$20")
+    c_oi_p = ws.cell(27, 6, "=E27/$E$24")
     c_oi_p.font = f_td; c_oi_p.alignment = a_right; c_oi_p.number_format = NF_PCT; c_oi_p.fill = fill_white; c_oi_p.border = b_grid
-    ws.row_dimensions[23].height = 20
+    ws.row_dimensions[27].height = 20
 
-    # Fila Gran Total Resultado Consolidado (Fila 24)
-    ws.cell(24, 2, "(=) RESULTADO INTEGRAL DEL PERIODO").font = Font(name=FONT_NAME, size=9, bold=True, color=C_WHITE)
-    ws.cell(24, 2).fill = fill_banner; ws.cell(24, 2).alignment = a_left; ws.cell(24, 2).border = b_double_bottom
+    # Fila Gran Total Resultado Consolidado (Fila 28)
+    ws.cell(28, 2, "(=) RESULTADO INTEGRAL DEL PERIODO").font = Font(name=FONT_NAME, size=9, bold=True, color=C_WHITE)
+    ws.cell(28, 2).fill = fill_banner; ws.cell(28, 2).alignment = a_left; ws.cell(28, 2).border = b_double_bottom
     for col_i in range(3, 5):
-        c = ws.cell(24, col_i, "CONSOLIDADO"); c.font = Font(name=FONT_NAME, size=8, bold=True, color=C_WHITE); c.alignment = a_center; c.fill = fill_banner; c.border = b_double_bottom
+        c = ws.cell(28, col_i, "CONSOLIDADO"); c.font = Font(name=FONT_NAME, size=8, bold=True, color=C_WHITE); c.alignment = a_center; c.fill = fill_banner; c.border = b_double_bottom
 
-    c_gt_v = ws.cell(24, 5, "=E22+E23")
+    c_gt_v = ws.cell(28, 5, "=E26+E27")
     c_gt_v.font = Font(name=FONT_NAME, size=9, bold=True, color=C_WHITE); c_gt_v.alignment = a_right; c_gt_v.number_format = NF_CURR; c_gt_v.fill = fill_banner; c_gt_v.border = b_double_bottom
 
-    c_gt_p = ws.cell(24, 6, "=E24/$E$20")
+    c_gt_p = ws.cell(28, 6, "=E28/$E$24")
     c_gt_p.font = Font(name=FONT_NAME, size=9, bold=True, color=C_WHITE); c_gt_p.alignment = a_right; c_gt_p.number_format = NF_PCT; c_gt_p.fill = fill_banner; c_gt_p.border = b_double_bottom
-    ws.row_dimensions[24].height = 24
+    ws.row_dimensions[28].height = 24
     start_sed_r = 7 # fila inicial en Consolidado por Sede
     for s_i, sede_nom in enumerate(sedes):
-        idx_r = 12 + s_i
+        idx_r = 16 + s_i
         curr_s_r = start_sed_r + s_i
         r_fill = fill_zebra if s_i % 2 == 0 else fill_white
 
@@ -2509,36 +2630,37 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
         ws.row_dimensions[idx_r].height = 20
 
     # Total Sedes (Fila dinámica según cantidad de sedes)
-    tot_r_sed = 12 + len(sedes)
+    tot_r_sed = 16 + len(sedes)
     max_s_r = tot_r_sed - 1
     ws.cell(tot_r_sed, 8, "TOTAL TODAS LAS SEDES").font = f_total
     ws.cell(tot_r_sed, 8).alignment = a_left; ws.cell(tot_r_sed, 8).fill = fill_tot; ws.cell(tot_r_sed, 8).border = b_grid
 
-    c_t_f = ws.cell(tot_r_sed, 9, f"=SUM(I12:I{max_s_r})")
+    c_t_f = ws.cell(tot_r_sed, 9, f"=SUM(I16:I{max_s_r})")
     c_t_f.font = f_total; c_t_f.alignment = a_center; c_t_f.number_format = NF_INT; c_t_f.fill = fill_tot; c_t_f.border = b_grid
 
-    c_t_vb = ws.cell(tot_r_sed, 10, f"=SUM(J12:J{max_s_r})")
+    c_t_vb = ws.cell(tot_r_sed, 10, f"=SUM(J16:J{max_s_r})")
     c_t_vb.font = f_total; c_t_vb.alignment = a_right; c_t_vb.number_format = NF_CURR; c_t_vb.fill = fill_tot; c_t_vb.border = b_grid
 
-    c_t_nc = ws.cell(tot_r_sed, 11, f"=SUM(K12:K{max_s_r})")
+    c_t_nc = ws.cell(tot_r_sed, 11, f"=SUM(K16:K{max_s_r})")
     c_t_nc.font = f_total; c_t_nc.alignment = a_right; c_t_nc.number_format = NF_CURR; c_t_nc.fill = fill_tot; c_t_nc.border = b_grid
 
-    c_t_fn = ws.cell(tot_r_sed, 12, f"=SUM(L12:L{max_s_r})")
+    c_t_fn = ws.cell(tot_r_sed, 12, f"=SUM(L16:L{max_s_r})")
     c_t_fn.font = f_total; c_t_fn.alignment = a_right; c_t_fn.number_format = NF_CURR; c_t_fn.fill = fill_tot; c_t_fn.border = b_grid
     ws.row_dimensions[tot_r_sed].height = 22
 
-    # 4. GRÁFICOS EJECUTIVOS (Filas 23 en adelante)
+    # 4. GRÁFICOS EJECUTIVOS (Filas 30 en adelante)
     try:
         chart_doughnut = DoughnutChart()
         chart_doughnut.title = "Composición de Facturación por Línea de Negocio"
         chart_doughnut.style = 10
-        data_d = Reference(ws, min_col=5, min_row=12, max_row=17)
-        cats_d = Reference(ws, min_col=2, min_row=12, max_row=17)
+        data_d = Reference(ws, min_col=5, min_row=16, max_row=21)
+        cats_d = Reference(ws, min_col=2, min_row=16, max_row=21)
         chart_doughnut.add_data(data_d)
         chart_doughnut.set_categories(cats_d)
         chart_doughnut.width = 14
         chart_doughnut.height = 8.5
-        ws.add_chart(chart_doughnut, "B26")
+        chart_row = max(30, tot_r_sed + 2)
+        ws.add_chart(chart_doughnut, f"B{chart_row}")
 
         chart_bar = BarChart()
         chart_bar.type = "col"
@@ -2546,14 +2668,14 @@ def _crear_dashboard_gerencial(wb, tb_data, tot_sed_r, sedes):
         chart_bar.title = "Facturación Neta por Centro de Costo (Sedes)"
         chart_bar.y_axis.title = "COP ($)"
         chart_bar.x_axis.title = "Sede"
-        data_b = Reference(ws, min_col=12, min_row=11, max_row=11 + len(sedes))
-        cats_b = Reference(ws, min_col=8, min_row=12, max_row=11 + len(sedes))
+        data_b = Reference(ws, min_col=12, min_row=15, max_row=15 + len(sedes))
+        cats_b = Reference(ws, min_col=8, min_row=16, max_row=15 + len(sedes))
         chart_bar.add_data(data_b, titles_from_data=True)
         chart_bar.set_categories(cats_b)
         chart_bar.legend = None
         chart_bar.width = 16
         chart_bar.height = 8.5
-        ws.add_chart(chart_bar, "H26")
+        ws.add_chart(chart_bar, f"H{chart_row}")
     except Exception as e_ch:
         print(f"Aviso: No se pudo agregar gráfico en Dashboard: {e_ch}")
 
@@ -2990,7 +3112,10 @@ def _style_pastel_gastos(ws, accounts_51, accounts_52, accounts_53, sede_data, s
     ws.cell(row=r_sin_int, column=2, value='Gastos por sede sin interes').font = f_sin_int; ws.cell(row=r_sin_int, column=2).fill = fill_sin_int; ws.row_dimensions[r_sin_int].height = 24
     for c_i in range(3, 11):
         c_let = get_column_letter(c_i)
-        c = ws.cell(row=r_sin_int, column=c_i, value=f"=+{c_let}{r_total}-{c_let}{row_int}")
+        if row_int:
+            c = ws.cell(row=r_sin_int, column=c_i, value=f"=+{c_let}{r_total}-{c_let}{row_int}")
+        else:
+            c = ws.cell(row=r_sin_int, column=c_i, value=f"=+{c_let}{r_total}")
         c.font = f_sin_int; c.fill = fill_sin_int; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'; c.border = subtotal_border
     for c_i in [1, 2]:
         ws.cell(row=r_sin_int, column=c_i).fill = fill_sin_int; ws.cell(row=r_sin_int, column=c_i).border = subtotal_border
@@ -3237,6 +3362,22 @@ def _adjuntar_hojas_gastos_y_utilidad(
     ]
     wb_source = openpyxl.load_workbook(ruta_gastos, read_only=True)
     ws_c = wb_source['Consolidado']
+
+    # Cargar configuración dinámica de cuentas de gastos excluidas
+    cfg_vend = cargar_config_vendedores()
+    cuentas_excluidas = [str(x).strip() for x in cfg_vend.get("cuentas_excluidas_gastos", ["53152001"]) if str(x).strip()]
+
+    def _esta_excluida(c_code):
+        c_clean = str(c_code).strip()
+        # Seguridad inquebrantable: 53052001 (Intereses de Deuda) nunca debe excluirse
+        if c_clean == "53052001":
+            return False
+        for excl in cuentas_excluidas:
+            ex_clean = str(excl).strip()
+            if ex_clean and (c_clean == ex_clean or c_clean.startswith(ex_clean)):
+                return True
+        return False
+
     accounts_51, accounts_52, accounts_53 = [], [], []
     for row in ws_c.iter_rows(min_row=4, values_only=True):
         code = str(row[0]).strip() if row[0] is not None else ''
@@ -3244,6 +3385,8 @@ def _adjuntar_hojas_gastos_y_utilidad(
         deb = float(row[4]) if row[4] is not None else 0.0
         cred = float(row[5]) if row[5] is not None else 0.0
         if len(code) >= 6 and code.startswith('5'):
+            if _esta_excluida(code):
+                continue
             net = deb - cred
             item = (code, name, net)
             if code.startswith('51'): accounts_51.append(item)
@@ -3259,6 +3402,8 @@ def _adjuntar_hojas_gastos_y_utilidad(
             deb = float(row[4]) if row[4] is not None else 0.0
             cred = float(row[5]) if row[5] is not None else 0.0
             if len(code) >= 6 and code.startswith('5'):
+                if _esta_excluida(code):
+                    continue
                 sede_data[s_sh][code] = sede_data[s_sh].get(code, 0.0) + (deb - cred)
     wb_source.close()
 
@@ -3466,6 +3611,17 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
         except Exception as e_tb:
             print(f"Advertencia al pre-cargar Trial Balance: {e_tb}")
 
+    def _safe_num(val, default=0.0):
+        if val is None:
+            return default
+        if isinstance(val, (int, float)):
+            return float(val)
+        v_str = str(val).strip().replace('$', '').replace(' ', '')
+        try:
+            return float(v_str)
+        except (ValueError, TypeError):
+            return default
+
     processed_rows = []
     for r_vals in raw_rows:
         num = str(r_vals[0] or "").strip()
@@ -3479,10 +3635,10 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
         com = r_vals[8]
         eq = r_vals[9]
         act = r_vals[10]
-        base = float(r_vals[11] or 0.0)
-        imp = float(r_vals[12] or 0.0)
-        tot = float(r_vals[13] or 0.0)
-        imp_adeu = float(r_vals[14] or 0.0)
+        base = _safe_num(r_vals[11])
+        imp = _safe_num(r_vals[12])
+        tot = _safe_num(r_vals[13])
+        imp_adeu = _safe_num(r_vals[14])
         moneda = r_vals[15] or "COP"
         fe_elec = r_vals[16]
         edi_bloq = r_vals[17]
@@ -4528,7 +4684,7 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
             # Fila 20: Otros Ingresos del Periodo
             ws_bal.cell(curr_b_r, 2, "(+) OTROS INGRESOS DEL PERIODO (NO OPERACIONALES - BALANCE)").font = f_dat_bold
             ws_bal.cell(curr_b_r, 2).alignment = a_left; ws_bal.cell(curr_b_r, 2).border = b_thin
-            ws_bal.cell(curr_b_r, 3, "4180 / 4210 / 4225 / 4235 / 4295").font = f_dat; ws_bal.cell(curr_b_r, 3).alignment = a_left; ws_bal.cell(curr_b_r, 3).border = b_thin
+            ws_bal.cell(curr_b_r, 3, "4180 / 4210 / 4225 / 4235 / 4275 / 4295").font = f_dat; ws_bal.cell(curr_b_r, 3).alignment = a_left; ws_bal.cell(curr_b_r, 3).border = b_thin
             ws_bal.cell(curr_b_r, 4, "Ver Detalle Sección 2 abajo").font = f_dat; ws_bal.cell(curr_b_r, 4).alignment = a_center; ws_bal.cell(curr_b_r, 4).border = b_thin
 
             c_oi = ws_bal.cell(curr_b_r, 5, tb_data.get("total_otros_ingresos", 0.0))
@@ -4584,8 +4740,11 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                 c_cred = ws_bal.cell(curr_b_r, 5, cred_val)
                 c_cred.font = f_dat_bold; c_cred.alignment = a_right; c_cred.number_format = NF_CURR_DEC; c_cred.fill = r_fill; c_cred.border = b_thin
 
-                # Saldo Reconocido: Fórmula viva = Crédito (Col E) - Débito (Col D)
-                c_net = ws_bal.cell(curr_b_r, 6, f"=E{curr_b_r}-D{curr_b_r}")
+                # Saldo Reconocido:
+                # - Cuentas de naturaleza débito (grupo 4275*): -(Débito - Crédito) para restar del Total Otros Ingresos
+                # - Cuentas de ingreso normales: Crédito (Col E) - Débito (Col D)
+                formula_saldo = f"=-(D{curr_b_r}-E{curr_b_r})" if item.get("naturaleza_debito") else f"=E{curr_b_r}-D{curr_b_r}"
+                c_net = ws_bal.cell(curr_b_r, 6, formula_saldo)
                 c_net.font = f_dat_bold; c_net.alignment = a_right; c_net.number_format = NF_CURR_DEC; c_net.fill = r_fill; c_net.border = b_thin
 
                 ws_bal.cell(curr_b_r, 7, item["detalle"]).font = f_dat; ws_bal.cell(curr_b_r, 7).alignment = a_left; ws_bal.cell(curr_b_r, 7).fill = r_fill; ws_bal.cell(curr_b_r, 7).border = b_thin
@@ -5167,6 +5326,20 @@ def extraer_metricas_periodo(ruta_ventas=None, ruta_tb=None, ruta_gastos=None, p
                 ('GRANADA TVS', 'Granada TVS'),
                 ('CARREÑO', 'Carreño')
             ]
+            # Cargar configuración de cuentas de gastos excluidas
+            cfg_vend_m = cargar_config_vendedores()
+            cuentas_excluidas_m = [str(x).strip() for x in cfg_vend_m.get("cuentas_excluidas_gastos", ["53152001"]) if str(x).strip()]
+
+            def _esta_excluida_m(c_code):
+                c_clean = str(c_code).strip()
+                if c_clean == "53052001":
+                    return False
+                for excl in cuentas_excluidas_m:
+                    ex_clean = str(excl).strip()
+                    if ex_clean and (c_clean == ex_clean or c_clean.startswith(ex_clean)):
+                        return True
+                return False
+
             wb_g = openpyxl.load_workbook(ruta_gastos, data_only=True)
             if 'Consolidado' in wb_g.sheetnames:
                 ws_c = wb_g['Consolidado']
@@ -5178,6 +5351,8 @@ def extraer_metricas_periodo(ruta_ventas=None, ruta_tb=None, ruta_gastos=None, p
                     cred = float(row[5] or 0.0)
                     net = deb - cred
                     if code.startswith('5'):
+                        if _esta_excluida_m(code):
+                            continue
                         tot_5 += net
                         if code == '53052001':
                             int_g += net
@@ -5195,6 +5370,8 @@ def extraer_metricas_periodo(ruta_ventas=None, ruta_tb=None, ruta_gastos=None, p
                         cred = float(row[5] or 0.0)
                         net = deb - cred
                         if code.startswith('5'):
+                            if _esta_excluida_m(code):
+                                continue
                             s_tot += net
                             if code == '53052001':
                                 s_int += net
