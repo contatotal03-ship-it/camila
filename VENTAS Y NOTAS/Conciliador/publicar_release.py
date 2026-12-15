@@ -98,9 +98,13 @@ def build_exe_and_zip(version):
     vc_redist = BASE_DIR / "VC_redist.x64.exe"
 
     py_ver_dll = f"python{sys.version_info.major}{sys.version_info.minor}.dll"
+    # Usar SIEMPRE vcruntime140*.dll de System32 (14.44+, compatible con python314.dll MSC v.1944)
+    # y solo caer a py_dir si no existiera en System32.
+    vc140 = (sys32 / "vcruntime140.dll") if (sys32 / "vcruntime140.dll").exists() else (py_dir / "vcruntime140.dll")
+    vc140_1 = (sys32 / "vcruntime140_1.dll") if (sys32 / "vcruntime140_1.dll").exists() else (py_dir / "vcruntime140_1.dll")
     candidate_dlls = [
-        py_dir / "vcruntime140.dll",
-        py_dir / "vcruntime140_1.dll",
+        vc140,
+        vc140_1,
         py_dir / py_ver_dll,
         py_dir / "python3.dll",
         sys32 / "msvcp140.dll",
@@ -109,6 +113,7 @@ def build_exe_and_zip(version):
         sys32 / "msvcp140_atomic_wait.dll",
         sys32 / "msvcp140_codecvt_ids.dll",
         sys32 / "vccorlib140.dll",
+        sys32 / "concrt140.dll",
     ]
     existing_dlls = [d for d in candidate_dlls if d.exists()]
 
@@ -122,6 +127,22 @@ def build_exe_and_zip(version):
         "--exclude-module", "PyQt5",
         "--exclude-module", "PySide6",
         "--exclude-module", "PySide2",
+        "--exclude-module", "IPython",
+        "--exclude-module", "jedi",
+        "--exclude-module", "parso",
+        "--exclude-module", "zmq",
+        "--exclude-module", "tkinter",
+        "--exclude-module", "matplotlib",
+        "--exclude-module", "scipy",
+        "--exclude-module", "pytest",
+        "--exclude-module", "notebook",
+        "--exclude-module", "jupyter",
+        "--exclude-module", "sphinx",
+        "--exclude-module", "playwright",
+        "--exclude-module", "selenium",
+        "--exclude-module", "cv2",
+        "--exclude-module", "torch",
+        "--exclude-module", "PIL",
     ]
     for d in existing_dlls:
         cmd.append(f"--add-binary={d};.")
