@@ -373,7 +373,28 @@ def _perform_update(parent_widget, remote_info):
     def on_finished(bat_path):
         progress_dialog.accept()
         try:
-            subprocess.Popen(bat_path, shell=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            clean_env = os.environ.copy()
+            for k in (
+                "_MEIPASS2",
+                "_PYI_APPLICATION_HOME_DIR",
+                "_PYI_ARCHIVE_FILE",
+                "_PYI_PARENT_PROCESS_LEVEL",
+                "PYTHONHOME",
+                "PYTHONPATH",
+                "TCL_LIBRARY",
+                "TK_LIBRARY",
+            ):
+                clean_env.pop(k, None)
+            if "PATH" in clean_env:
+                clean_env["PATH"] = os.pathsep.join(
+                    p for p in clean_env["PATH"].split(os.pathsep) if "_MEI" not in p
+                )
+            subprocess.Popen(
+                bat_path,
+                shell=True,
+                env=clean_env,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            )
             sys.exit(0)
         except Exception:
             sys.exit(0)
@@ -437,6 +458,12 @@ xcopy /s /e /y /q "{staging_dir}\\*" "{app_dir}\\" > nul
 if exist "{app_dir}\\VC_redist.x64.exe" (
     start /wait "" "{app_dir}\\VC_redist.x64.exe" /quiet /norestart
 )
+set "_MEIPASS2="
+set "_PYI_APPLICATION_HOME_DIR="
+set "_PYI_ARCHIVE_FILE="
+set "_PYI_PARENT_PROCESS_LEVEL="
+set "PYTHONHOME="
+set "PYTHONPATH="
 start "" "{current_exe}"
 rd /s /q "{temp_dir}" > nul 2>&1
 del "%~f0" > nul
@@ -454,6 +481,12 @@ if exist "{current_exe}" (
     goto loop
 )
 move /y "{temp_download_file}" "{current_exe}" > nul
+set "_MEIPASS2="
+set "_PYI_APPLICATION_HOME_DIR="
+set "_PYI_ARCHIVE_FILE="
+set "_PYI_PARENT_PROCESS_LEVEL="
+set "PYTHONHOME="
+set "PYTHONPATH="
 start "" "{current_exe}"
 rd /s /q "{temp_dir}" > nul 2>&1
 del "%~f0" > nul
