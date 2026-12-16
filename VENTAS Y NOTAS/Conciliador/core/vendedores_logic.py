@@ -6105,11 +6105,13 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                 if os.path.exists(s_dir):
                     for f in os.listdir(s_dir):
                         fl = f.lower()
-                        if fl.startswith("~$") or fl.startswith("informe_") or fl.startswith("informe "):
+                        if fl.startswith("~$") or fl.startswith("informe_") or fl.startswith("informe ") or "dashboard" in fl or "trial_balance" in fl or "balance" in fl or "asiento" in fl or "account.move" in fl:
                             continue
-                        if fl.endswith(".xlsx") and "gasto" in fl:
+                        if fl.endswith(".xlsx") and ("gasto" in fl or "centro" in fl or "costo" in fl):
                             full_f = os.path.join(s_dir, f)
-                            if "centro" in fl and not cand_preferido:
+                            if ("gasto" in fl and "centro" in fl) and not cand_preferido:
+                                cand_preferido = full_f
+                            elif ("centro" in fl or "costo" in fl) and not cand_preferido:
                                 cand_preferido = full_f
                             elif not cand_gasto:
                                 cand_gasto = full_f
@@ -6258,9 +6260,9 @@ def auto_detectar_meses_en_carpeta(ruta_carpeta):
             v_file, tb_file, g_file = None, None, None
             for f in files_src:
                 fn = os.path.basename(f).lower()
-                if 'gasto' in fn: g_file = f
-                elif 'trial_balance' in fn or 'balance' in fn: tb_file = f
+                if 'trial_balance' in fn or 'balance' in fn: tb_file = f
                 elif 'asiento' in fn or 'account.move' in fn or 'venta' in fn: v_file = f
+                elif 'gasto' in fn or 'centro' in fn or 'costo' in fn: g_file = f
 
             if not p_name:
                 p_name = _detectar_mes_nom(' '.join(os.path.basename(f) for f in files_src)) or os.path.basename(sdir)
@@ -6311,29 +6313,47 @@ def auto_detectar_meses_en_carpeta(ruta_carpeta):
 
     files_root = [os.path.join(ruta_carpeta, f) for f in os.listdir(ruta_carpeta) if f.endswith(('.xlsx', '.xls')) and not f.startswith('~$')]
     files_root_src = [f for f in files_root if not any(x in os.path.basename(f).lower() for x in ignored)]
+    root_folder_mes = _detectar_mes_nom(os.path.basename(ruta_carpeta))
     unmatched_root_sales = []
+    unmatched_root_gastos = []
     for f in files_root_src:
         fn = os.path.basename(f).lower()
+        is_tb = ('trial_balance' in fn or 'balance' in fn)
+        is_sales = ('asiento' in fn or 'account.move' in fn or 'venta' in fn)
+        is_gastos = (not is_tb and not is_sales and ('gasto' in fn or 'centro' in fn or 'costo' in fn))
+
         m_name = _detectar_mes_nom(fn)
-        if not m_name and ('asiento' in fn or 'account.move' in fn or 'venta' in fn):
-            m_name = _detectar_mes_desde_excel_ventas(f)
-            if not m_name:
-                unmatched_root_sales.append(f)
-                continue
+        if not m_name:
+            if is_sales:
+                m_name = _detectar_mes_desde_excel_ventas(f) or root_folder_mes
+                if not m_name:
+                    unmatched_root_sales.append(f)
+                    continue
+            elif is_gastos:
+                m_name = root_folder_mes
+                if not m_name:
+                    unmatched_root_gastos.append(f)
+                    continue
+            elif is_tb:
+                m_name = root_folder_mes
         if not m_name:
             continue
         if m_name not in periodos_dict:
             periodos_dict[m_name] = {'periodo': m_name, 'ventas': None, 'balance': None, 'gastos': None, 'carpeta': ruta_carpeta}
 
-        if 'gasto' in fn: periodos_dict[m_name]['gastos'] = f
-        elif 'trial_balance' in fn or 'balance' in fn: periodos_dict[m_name]['balance'] = f
-        elif 'asiento' in fn or 'account.move' in fn or 'venta' in fn: periodos_dict[m_name]['ventas'] = f
+        if is_tb: periodos_dict[m_name]['balance'] = f
+        elif is_sales: periodos_dict[m_name]['ventas'] = f
+        elif is_gastos: periodos_dict[m_name]['gastos'] = f
 
-    # Si quedó un archivo de ventas sin mes en la raíz y solo hay 1 período en la raíz, asociarlo
+    # Si quedó un archivo de ventas o gastos sin mes en la raíz y solo hay 1 período en la raíz, asociarlo
     if unmatched_root_sales:
         root_periods = [k for k, v in periodos_dict.items() if v.get('carpeta') == ruta_carpeta and not v.get('ventas')]
         if len(root_periods) == 1:
             periodos_dict[root_periods[0]]['ventas'] = unmatched_root_sales[0]
+    if unmatched_root_gastos:
+        root_periods = [k for k, v in periodos_dict.items() if v.get('carpeta') == ruta_carpeta and not v.get('gastos')]
+        if len(root_periods) == 1:
+            periodos_dict[root_periods[0]]['gastos'] = unmatched_root_gastos[0]
 
     mes_order = {m: idx for idx, m in enumerate(meses_keys)}
     def _sort_key(p_item):
@@ -6760,7 +6780,245 @@ def procesar_comparativo_multi_mes(lista_periodos, ruta_salida=None):
     for idx in range(n_per + 2):
         ws_v.column_dimensions[get_column_letter(3 + idx)].width = 24
 
+    # ── HOJA 4: ANÁLISIS VERTICAL (100% FÓRMULAS VIVAS) ──
+    ws_av = wb.create_sheet('Análisis Vertical')
+    ws_av.sheet_view.showGridLines = False
+    f_sec_av = Font(name=FONT_NAME, size=11, bold=True, color='1B365D')
+    fill_sec_av = PatternFill(start_color='E8EEF5', end_color='E8EEF5', fill_type='solid')
+    NF_VAR_CURR = '+$#,##0.00;-$#,##0.00;"-"'
+    NF_VAR_PCT = '+0.0%;-0.0%;0.0%'
+
+    ws_av.cell(2, 2, 'CH INVERSIONES COLOMBIA S.A.S ZOMAC | NIT 901.368.587-8').font = f_title
+    ws_av.cell(3, 2, 'ANÁLISIS VERTICAL COMPARATIVO MULTI-MES (ESTRUCTURA PORCENTUAL CON FÓRMULAS VIVAS)').font = f_sub
+    ws_av.row_dimensions[2].height = 22
+    ws_av.row_dimensions[3].height = 18
+
+    def _escribir_hdr_vertical(ws_t, r_h, titulo_col_b):
+        ws_t.row_dimensions[r_h].height = 30
+        c0 = ws_t.cell(r_h, 2, titulo_col_b)
+        c0.font = f_hdr; c0.fill = fill_hdr; c0.border = b_thin
+        c0.alignment = Alignment(horizontal='left', vertical='center', wrap_text=True)
+        for idx_p, p_item in enumerate(periodos_data):
+            ci = 3 + idx_p
+            ch = ws_t.cell(r_h, ci, f"{p_item['periodo']}\n(% Vertical)")
+            ch.font = f_hdr; ch.fill = fill_hdr; ch.border = b_thin
+            ch.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+        ct = ws_t.cell(r_h, c_tot_idx, 'TOTAL ACUMULADO\n(% Vertical)')
+        ct.font = f_hdr; ct.fill = fill_sub_hdr; ct.border = b_thin
+        ct.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
+    # Sección 1: Análisis Vertical Estado de Resultados (Base 100% = Ingresos Operacionales Netos)
+    r_av = 5
+    ws_av.cell(r_av, 2, '1. ANÁLISIS VERTICAL — ESTADO DE RESULTADOS (Base 100% = Ingresos Operacionales Netos de cada período)').font = f_sec_av
+    ws_av.row_dimensions[r_av].height = 22
+    r_av += 1
+    _escribir_hdr_vertical(ws_av, r_av, 'CONCEPTO FINANCIERO')
+    r_av += 1
+
+    sh_er = "'Estado Resultados Comparativo'"
+    for label, key, font, fill, border, _ in conceptos:
+        src_r = row_refs[key]
+        ws_av.row_dimensions[r_av].height = 22
+        c_l = ws_av.cell(r_av, 2, label)
+        c_l.font = font; c_l.border = border; c_l.alignment = Alignment(horizontal='left', vertical='center')
+        if fill: c_l.fill = fill
+        for idx_c in range(n_per + 1):
+            ci = 3 + idx_c
+            col_l = get_column_letter(ci)
+            c_v = ws_av.cell(r_av, ci, f"=IFERROR({sh_er}!{col_l}{src_r}/{sh_er}!{col_l}${r_net_in},0)")
+            c_v.font = font; c_v.border = border; c_v.number_format = NF_PCT; c_v.alignment = Alignment(horizontal='right', vertical='center')
+            if idx_c == n_per:
+                c_v.fill = fill if fill else fill_total
+            elif fill:
+                c_v.fill = fill
+        r_av += 1
+
+    # Sección 2: Análisis Vertical Gastos Operacionales por Sede (Base 100% = Total Gastos Operacionales)
+    r_av += 2
+    ws_av.cell(r_av, 2, '2. ANÁLISIS VERTICAL — PARTICIPACIÓN DE GASTOS OPERACIONALES POR SEDE (Base 100% = Total Gastos del período)').font = f_sec_av
+    ws_av.row_dimensions[r_av].height = 22
+    r_av += 1
+    _escribir_hdr_vertical(ws_av, r_av, 'CENTRO DE COSTO / SEDE')
+    r_av += 1
+
+    sh_g = "'Comparativo Gastos por Sede'"
+    av_g_start = r_av
+    for s_idx, s_nom in enumerate(sedes_nombres):
+        src_r = 6 + s_idx
+        ws_av.row_dimensions[r_av].height = 21
+        c_l = ws_av.cell(r_av, 2, s_nom)
+        c_l.font = f_dat_bold; c_l.border = b_thin; c_l.alignment = Alignment(horizontal='left', vertical='center')
+        for idx_c in range(n_per + 1):
+            ci = 3 + idx_c
+            col_l = get_column_letter(ci)
+            c_v = ws_av.cell(r_av, ci, f"=IFERROR({sh_g}!{col_l}{src_r}/{sh_g}!{col_l}${r_g},0)")
+            c_v.font = f_dat_bold if idx_c == n_per else f_dat
+            c_v.border = b_thin; c_v.number_format = NF_PCT; c_v.alignment = Alignment(horizontal='right', vertical='center')
+            if idx_c == n_per: c_v.fill = fill_total
+        r_av += 1
+    ws_av.row_dimensions[r_av].height = 23
+    c_tg = ws_av.cell(r_av, 2, 'TOTAL PARTICIPACIÓN GASTOS')
+    c_tg.font = f_dat_bold; c_tg.fill = fill_mint; c_tg.border = b_double; c_tg.alignment = Alignment(horizontal='left', vertical='center')
+    for idx_c in range(n_per + 1):
+        ci = 3 + idx_c
+        col_l = get_column_letter(ci)
+        c_t = ws_av.cell(r_av, ci, f"=SUM({col_l}{av_g_start}:{col_l}{r_av-1})")
+        c_t.font = f_dat_bold; c_t.fill = fill_mint; c_t.border = b_double; c_t.number_format = NF_PCT; c_t.alignment = Alignment(horizontal='right', vertical='center')
+    r_av += 1
+
+    # Sección 3: Análisis Vertical Ventas Brutas por Sede (Base 100% = Total Facturación Bruta)
+    r_av += 2
+    ws_av.cell(r_av, 2, '3. ANÁLISIS VERTICAL — PARTICIPACIÓN DE VENTAS BRUTAS POR SEDE (Base 100% = Total Facturación Bruta del período)').font = f_sec_av
+    ws_av.row_dimensions[r_av].height = 22
+    r_av += 1
+    _escribir_hdr_vertical(ws_av, r_av, 'CENTRO DE COSTO / SEDE')
+    r_av += 1
+
+    sh_v = "'Comparativo Ventas por Sede'"
+    av_v_start = r_av
+    for s_idx, s_nom in enumerate(sedes_nombres):
+        src_r = 6 + s_idx
+        ws_av.row_dimensions[r_av].height = 21
+        c_l = ws_av.cell(r_av, 2, s_nom)
+        c_l.font = f_dat_bold; c_l.border = b_thin; c_l.alignment = Alignment(horizontal='left', vertical='center')
+        for idx_c in range(n_per + 1):
+            ci = 3 + idx_c
+            col_l = get_column_letter(ci)
+            c_v = ws_av.cell(r_av, ci, f"=IFERROR({sh_v}!{col_l}{src_r}/{sh_v}!{col_l}${r_v},0)")
+            c_v.font = f_dat_bold if idx_c == n_per else f_dat
+            c_v.border = b_thin; c_v.number_format = NF_PCT; c_v.alignment = Alignment(horizontal='right', vertical='center')
+            if idx_c == n_per: c_v.fill = fill_total
+        r_av += 1
+    ws_av.row_dimensions[r_av].height = 23
+    c_tv = ws_av.cell(r_av, 2, 'TOTAL PARTICIPACIÓN VENTAS')
+    c_tv.font = f_dat_bold; c_tv.fill = fill_mint; c_tv.border = b_double; c_tv.alignment = Alignment(horizontal='left', vertical='center')
+    for idx_c in range(n_per + 1):
+        ci = 3 + idx_c
+        col_l = get_column_letter(ci)
+        c_t = ws_av.cell(r_av, ci, f"=SUM({col_l}{av_v_start}:{col_l}{r_av-1})")
+        c_t.font = f_dat_bold; c_t.fill = fill_mint; c_t.border = b_double; c_t.number_format = NF_PCT; c_t.alignment = Alignment(horizontal='right', vertical='center')
+
+    ws_av.column_dimensions['A'].width = 3
+    ws_av.column_dimensions['B'].width = 48
+    for idx in range(n_per + 2):
+        ws_av.column_dimensions[get_column_letter(3 + idx)].width = 22
+
+    # ── HOJA 5: ANÁLISIS HORIZONTAL (VARIACIONES $ Y % MES A MES + INICIO ➔ FIN) ──
+    ws_ah = wb.create_sheet('Análisis Horizontal')
+    ws_ah.sheet_view.showGridLines = False
+
+    ws_ah.cell(2, 2, 'CH INVERSIONES COLOMBIA S.A.S ZOMAC | NIT 901.368.587-8').font = f_title
+    ws_ah.cell(3, 2, 'ANÁLISIS HORIZONTAL COMPARATIVO MULTI-MES (VARIACIONES ABSOLUTAS $ Y RELATIVAS % CON FÓRMULAS VIVAS)').font = f_sub
+    ws_ah.row_dimensions[2].height = 22
+    ws_ah.row_dimensions[3].height = 18
+
+    # Construir pares dinámicos: cada mes consecutivo (i-1 -> i), y si hay 3+ meses, también (Mes 1 -> Mes N)
+    pares_h = []
+    for i in range(1, n_per):
+        col_a = get_column_letter(3 + i - 1)
+        col_b = get_column_letter(3 + i)
+        lbl_par = f"{periodos_data[i-1]['periodo']} ➔ {periodos_data[i]['periodo']}"
+        pares_h.append((col_a, col_b, lbl_par, False))
+    if n_per >= 3:
+        col_first = get_column_letter(3)
+        col_last = get_column_letter(3 + n_per - 1)
+        lbl_tot_par = f"ACUM. {periodos_data[0]['periodo']} ➔ {periodos_data[-1]['periodo']}"
+        pares_h.append((col_first, col_last, lbl_tot_par, True))
+
+    def _escribir_hdr_horizontal(ws_t, r_h, titulo_col_b):
+        ws_t.row_dimensions[r_h].height = 34
+        c0 = ws_t.cell(r_h, 2, titulo_col_b)
+        c0.font = f_hdr; c0.fill = fill_hdr; c0.border = b_thin
+        c0.alignment = Alignment(horizontal='left', vertical='center', wrap_text=True)
+        col_cur = 3
+        for _, _, lbl_p, is_ext in pares_h:
+            fl_h = fill_sub_hdr if is_ext else fill_hdr
+            c_abs = ws_t.cell(r_h, col_cur, f"Var. $\n{lbl_p}")
+            c_abs.font = f_hdr; c_abs.fill = fl_h; c_abs.border = b_thin
+            c_abs.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+            c_rel = ws_t.cell(r_h, col_cur + 1, f"Var. %\n{lbl_p}")
+            c_rel.font = f_hdr; c_rel.fill = fl_h; c_rel.border = b_thin
+            c_rel.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+            col_cur += 2
+
+    def _escribir_fila_horizontal(ws_t, r_dest, lbl_row, sh_src, src_r, fn, fl, bd):
+        ws_t.row_dimensions[r_dest].height = 22
+        c_l = ws_t.cell(r_dest, 2, lbl_row)
+        c_l.font = fn; c_l.border = bd; c_l.alignment = Alignment(horizontal='left', vertical='center')
+        if fl: c_l.fill = fl
+        col_cur = 3
+        for col_a, col_b, _, is_ext in pares_h:
+            f_abs = f"={sh_src}!{col_b}{src_r}-{sh_src}!{col_a}{src_r}"
+            f_rel = f"=IFERROR(({sh_src}!{col_b}{src_r}-{sh_src}!{col_a}{src_r})/ABS({sh_src}!{col_a}{src_r}),0)"
+            c_a = ws_t.cell(r_dest, col_cur, f_abs)
+            c_a.font = fn; c_a.border = bd; c_a.number_format = NF_VAR_CURR; c_a.alignment = Alignment(horizontal='right', vertical='center')
+            c_p = ws_t.cell(r_dest, col_cur + 1, f_rel)
+            c_p.font = fn; c_p.border = bd; c_p.number_format = NF_VAR_PCT; c_p.alignment = Alignment(horizontal='right', vertical='center')
+            if fl:
+                c_a.fill = fl; c_p.fill = fl
+            elif is_ext:
+                c_a.fill = fill_total; c_p.fill = fill_total
+            col_cur += 2
+
+    # Sección 1: Análisis Horizontal Estado de Resultados
+    r_ah = 5
+    ws_ah.cell(r_ah, 2, '1. ANÁLISIS HORIZONTAL — ESTADO DE RESULTADOS (Variación absoluta $ y relativa % entre períodos)').font = f_sec_av
+    ws_ah.row_dimensions[r_ah].height = 22
+    r_ah += 1
+    _escribir_hdr_horizontal(ws_ah, r_ah, 'CONCEPTO FINANCIERO')
+    r_ah += 1
+    for label, key, font, fill, border, _ in conceptos:
+        _escribir_fila_horizontal(ws_ah, r_ah, label, sh_er, row_refs[key], font, fill, border)
+        r_ah += 1
+
+    # Sección 2: Análisis Horizontal Gastos Operacionales por Sede
+    r_ah += 2
+    ws_ah.cell(r_ah, 2, '2. ANÁLISIS HORIZONTAL — GASTOS OPERACIONALES POR SEDE (Variación $ y % entre períodos)').font = f_sec_av
+    ws_ah.row_dimensions[r_ah].height = 22
+    r_ah += 1
+    _escribir_hdr_horizontal(ws_ah, r_ah, 'CENTRO DE COSTO / SEDE')
+    r_ah += 1
+    for s_idx, s_nom in enumerate(sedes_nombres):
+        _escribir_fila_horizontal(ws_ah, r_ah, s_nom, sh_g, 6 + s_idx, f_dat, None, b_thin)
+        ws_ah.cell(r_ah, 2).font = f_dat_bold
+        r_ah += 1
+    _escribir_fila_horizontal(ws_ah, r_ah, 'TOTAL GASTOS OPERACIONALES', sh_g, r_g, f_dat_bold, fill_mint, b_double)
+    r_ah += 1
+
+    # Sección 3: Análisis Horizontal Ventas Brutas por Sede
+    r_ah += 2
+    ws_ah.cell(r_ah, 2, '3. ANÁLISIS HORIZONTAL — VENTAS BRUTAS POR SEDE (Variación $ y % entre períodos)').font = f_sec_av
+    ws_ah.row_dimensions[r_ah].height = 22
+    r_ah += 1
+    _escribir_hdr_horizontal(ws_ah, r_ah, 'CENTRO DE COSTO / SEDE')
+    r_ah += 1
+    for s_idx, s_nom in enumerate(sedes_nombres):
+        _escribir_fila_horizontal(ws_ah, r_ah, s_nom, sh_v, 6 + s_idx, f_dat, None, b_thin)
+        ws_ah.cell(r_ah, 2).font = f_dat_bold
+        r_ah += 1
+    _escribir_fila_horizontal(ws_ah, r_ah, 'TOTAL FACTURACIÓN BRUTA', sh_v, r_v, f_dat_bold, fill_mint, b_double)
+
+    ws_ah.column_dimensions['A'].width = 3
+    ws_ah.column_dimensions['B'].width = 48
+    for p_idx in range(len(pares_h)):
+        ws_ah.column_dimensions[get_column_letter(3 + p_idx * 2)].width = 23
+        ws_ah.column_dimensions[get_column_letter(4 + p_idx * 2)].width = 16
+
     wb.save(ruta_salida)
+
+    # Recalcular fórmulas vía Excel COM si está disponible (para caché inmediato al abrir)
+    try:
+        import win32com.client
+        excel = win32com.client.Dispatch("Excel.Application")
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        wb_com = excel.Workbooks.Open(os.path.abspath(ruta_salida))
+        excel.CalculateFull()
+        wb_com.Save()
+        wb_com.Close()
+        excel.Quit()
+    except Exception:
+        pass
 
     return {
         'ruta_guardada': ruta_salida,
