@@ -6,6 +6,8 @@
 *.exe
 *.msi
 *.zip
+*.dll
+INSTALAR_COMPONENTES_WINDOWS.bat
 Conciliador_Release/
 build/
 dist/

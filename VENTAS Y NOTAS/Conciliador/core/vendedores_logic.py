@@ -3554,6 +3554,289 @@ def _crear_hoja_separador_y_operacion(wb, det_max_r, sedes, tb_data=None):
 
 
 
+def _normalizar_nombre_sede(nombre_raw):
+    """
+    Normaliza dinámicamente el nombre de una sede / centro de costo a:
+      (canonical_key, display_name)
+    Evita colisiones de subcadenas (ej. 'Granada' vs 'Granada Mobility') y tildes
+    ('San Jose' vs 'San José', 'Inirida' vs 'Puerto Inírida', 'San Martin' vs 'San Martín').
+    Cualquier sede nueva en futuros meses se conserva automáticamente sin hardcodear.
+    """
+    import re, unicodedata
+    raw = str(nombre_raw or "").strip()
+    if not raw:
+        return ("SIN ASIGNAR", "Sin Asignar / Corporativo")
+    s_ascii = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    key = re.sub(r"\s+", " ", s_ascii).strip().upper()
+    if key in ("SAN JOSE", "SAN JOSE DEL GUAVIARE"):
+        return ("SAN JOSE", "San José")
+    if "GRANADA" in key and "MOBILITY" in key:
+        return ("GRANADA MOBILITY", "Granada Mobility")
+    if key in ("GRANADA", "GRANADA TVS", "TVS GRANADA"):
+        return ("GRANADA TVS", "Granada TVS")
+    if key in ("SAN MARTIN",):
+        return ("SAN MARTIN", "San Martín")
+    if key in ("VILLAVICENCIO", "VILLAVO"):
+        return ("VILLAVICENCIO", "Villavicencio")
+    if key in ("INIRIDA", "PUERTO INIRIDA", "PTO INIRIDA"):
+        return ("INIRIDA", "Puerto Inírida")
+    if key in ("CARRENO", "PUERTO CARRENO", "PTO CARRENO"):
+        return ("CARRENO", "Carreño")
+    if key in ("SIN ASIGNAR", "SIN ASIGNAR / CORPORATIVO", "CORPORATIVO", "NO ASIGNADO", "GENERAL"):
+        return ("SIN ASIGNAR", "Sin Asignar / Corporativo")
+    return (key, raw.title() if raw.isupper() else raw)
+
+
+def _extraer_clase5_de_hoja_gastos(ws, esta_excluida_fn):
+    """
+    Extrae cuentas contables Clase 5 (51*, 52*, 53*) de una pestaña de Balance/Gastos Odoo
+    soportando tanto el formato clásico (una fila por cuenta) como el formato Odoo
+    'trial_balance_by_partner' (fila encabezado + filas por tercero con Partner VAT + fila 'Total <code> ...'),
+    sin duplicar ni triplicar valores.
+    Retorna dict: {code: (name, debit - credit)}
+    """
+    col_code, col_name, col_vat, col_deb, col_cred = 0, 1, 2, 4, 5
+    data_start = 4
+    header_found = False
+
+    # Detectar dinámicamente encabezados y columnas en las primeras 10 filas
+    for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=10, values_only=True), 1):
+        vals = [str(v or "").strip().lower() for v in row]
+        if any("código" in v or "codigo" in v or "code" == v for v in vals) and any("debit" in v or "débito" in v or "debito" in v for v in vals):
+            for ci, v in enumerate(vals):
+                if "código" in v or "codigo" in v or v == "code":
+                    col_code = ci
+                elif "nombre" in v or "cuenta" in v or "account" in v:
+                    col_name = ci
+                elif "vat" in v or "nit" in v or "partner" in v or "tercero" in v:
+                    col_vat = ci
+                elif "debit" in v or "débito" in v or "debito" in v:
+                    col_deb = ci
+                elif "credit" in v or "crédito" in v or "credito" in v:
+                    col_cred = ci
+            data_start = r_idx + 1
+            header_found = True
+            break
+
+    header_rows = {}   # code -> (name, net) primera fila sin VAT ni 'Total '
+    total_rows = {}    # code -> net fila 'Total <code> ...'
+    fallback_rows = {} # code -> [name, net_sum] si una cuenta solo tuviera filas con VAT
+
+    def _to_float(v):
+        if v is None or v == "":
+            return 0.0
+        if isinstance(v, (int, float)):
+            return float(v)
+        s = str(v).replace("$", "").replace(" ", "").strip()
+        if "," in s and "." in s:
+            if s.rfind(",") > s.rfind("."):
+                s = s.replace(".", "").replace(",", ".")
+            else:
+                s = s.replace(",", "")
+        elif "," in s:
+            s = s.replace(",", ".")
+        try:
+            return float(s)
+        except Exception:
+            return 0.0
+
+    min_len = max(col_code, col_name, col_deb, col_cred) + 1
+    for row in ws.iter_rows(min_row=data_start, values_only=True):
+        if not row or len(row) < min_len:
+            continue
+        code = str(row[col_code] or "").strip()
+        if not (len(code) >= 6 and code.isdigit() and code.startswith("5")):
+            continue
+        if esta_excluida_fn(code):
+            continue
+
+        name = str(row[col_name] or "").strip()
+        vat = str(row[col_vat] or "").strip() if (col_vat is not None and col_vat < len(row)) else ""
+        deb = _to_float(row[col_deb])
+        cred = _to_float(row[col_cred])
+        net = deb - cred
+
+        if name.upper().startswith("TOTAL "):
+            total_rows[code] = net
+            if code not in header_rows:
+                clean_nm = name[6:].strip()
+                if clean_nm.startswith(code):
+                    clean_nm = clean_nm[len(code):].strip()
+                fallback_rows[code] = [clean_nm or code, net]
+        elif not vat:
+            if code not in header_rows:
+                header_rows[code] = (name or code, net)
+        else:
+            if code not in fallback_rows:
+                fallback_rows[code] = [name or code, net]
+            else:
+                fallback_rows[code][1] += net
+
+    result = {}
+    all_codes = sorted(set(header_rows.keys()) | set(total_rows.keys()) | set(fallback_rows.keys()))
+    for code in all_codes:
+        if code in total_rows:
+            nm = header_rows[code][0] if code in header_rows else fallback_rows.get(code, [code, 0.0])[0]
+            val = total_rows[code]
+        elif code in header_rows:
+            nm, val = header_rows[code]
+        else:
+            nm, val = fallback_rows[code]
+        result[code] = (nm, round(val, 2))
+    return result
+
+
+def _leer_libro_gastos_por_cc(ruta_gastos, ruta_tb=None, tb_data=None):
+    """
+    Parser único y 100% dinámico de Gastos por Centro de Costo (Clase 5: 51, 52, 53).
+    Usado tanto por el informe mensual individual ('Gastos por Centro Costo' + 'Estado de Resultados')
+    como por el Motor Comparativo Multi-Mes, garantizando paridad matemática exacta.
+
+    - Detecta dinámicamente todas las pestañas de sedes (sin nombres ni cantidad fija).
+    - Funciona con o sin pestaña 'Consolidado' (si no existe, concilia contra Balance Global Odoo si está disponible).
+    - Evita triple-conteo en formato Odoo 'trial_balance_by_partner'.
+    - Si existe diferencia entre Consolidado/Balance Global y suma de sedes (ej. intereses bancarios 53052001
+      o gastos corporativos sin centro de costo), agrega dinámicamente 'Sin Asignar / Corporativo' sin
+      alterar los valores reales de ninguna sede.
+    """
+    import openpyxl
+
+    cfg_vend = cargar_config_vendedores()
+    cuentas_excluidas = [str(x).strip() for x in cfg_vend.get("cuentas_excluidas_gastos", ["53152001"]) if str(x).strip()]
+
+    def _esta_excluida(c_code):
+        c_clean = str(c_code).strip()
+        # Seguridad inquebrantable: 53052001 (Intereses de Deuda) nunca debe excluirse
+        if c_clean == "53052001":
+            return False
+        for excl in cuentas_excluidas:
+            ex_clean = str(excl).strip()
+            if ex_clean and (c_clean == ex_clean or c_clean.startswith(ex_clean)):
+                return True
+        return False
+
+    wb_source = openpyxl.load_workbook(ruta_gastos, read_only=True, data_only=True)
+    ws_consolidado = None
+    sede_sheets = []  # lista de (sheet_name, display_name, canonical_key)
+
+    consolidado_names = {"consolidado", "total", "resumen", "general", "balance general", "empresa"}
+    for sh in wb_source.sheetnames:
+        sh_norm = sh.strip().lower()
+        if sh_norm in consolidado_names:
+            ws_consolidado = wb_source[sh]
+        else:
+            c_key, d_nom = _normalizar_nombre_sede(sh)
+            sede_sheets.append((sh, d_nom, c_key))
+
+    # Leer cada pestaña de sede
+    sede_data = {}      # sheet_name -> {code: net}
+    code_names = {}     # code -> account name
+    for sh, d_nom, c_key in sede_sheets:
+        parsed_s = _extraer_clase5_de_hoja_gastos(wb_source[sh], _esta_excluida)
+        sede_data[sh] = {}
+        for code, (nm, val) in parsed_s.items():
+            sede_data[sh][code] = val
+            if code not in code_names and nm:
+                code_names[code] = nm
+
+    # Construir universo Consolidado dinámicamente
+    cons_map = {}  # code -> (name, net)
+    if ws_consolidado is not None:
+        cons_map = _extraer_clase5_de_hoja_gastos(ws_consolidado, _esta_excluida)
+    else:
+        tb_obj = tb_data
+        if tb_obj is None and ruta_tb and os.path.exists(ruta_tb):
+            try:
+                tb_obj = leer_trial_balance_odoo(ruta_tb)
+            except Exception:
+                tb_obj = None
+        if tb_obj and tb_obj.get("cuentas"):
+            cuentas_tb = tb_obj["cuentas"]
+            keys_5 = [k for k in cuentas_tb.keys() if len(str(k)) >= 6 and str(k).isdigit() and str(k).startswith("5")]
+            for k in sorted(keys_5):
+                if _esta_excluida(k):
+                    continue
+                is_parent = any(other != k and other.startswith(k) for other in keys_5)
+                if is_parent and len(k) < 8:
+                    continue
+                v = cuentas_tb[k]
+                net = round(float(v.get("debit", 0.0)) - float(v.get("credit", 0.0)), 2)
+                nm = str(v.get("name", "")).strip() or code_names.get(k, k)
+                cons_map[k] = (nm, net)
+
+    wb_source.close()
+
+    # Unificar códigos de Consolidado y de Sedes
+    all_codes = sorted(set(cons_map.keys()) | set(code_names.keys()))
+    for c in all_codes:
+        if c in cons_map and cons_map[c][0]:
+            code_names[c] = cons_map[c][0]
+        elif c not in code_names:
+            code_names[c] = c
+
+    # Verificar si existe diferencia real entre Consolidado (Balance Global) y suma de sedes
+    unalloc_map = {}
+    has_unalloc = False
+    for code in all_codes:
+        s_sum = round(sum(sede_data[sh].get(code, 0.0) for sh, _, _ in sede_sheets), 2)
+        if code in cons_map:
+            c_net = round(cons_map[code][1], 2)
+            diff = round(c_net - s_sum, 2)
+            if abs(diff) > 0.01:
+                unalloc_map[code] = diff
+                has_unalloc = True
+        else:
+            # Cuenta solo presente en sedes (no en Consolidado)
+            cons_map[code] = (code_names[code], s_sum)
+
+    sedes_keys = [(sh, d_nom, c_key) for sh, d_nom, c_key in sede_sheets]
+    if has_unalloc:
+        unalloc_sh = "__SIN_ASIGNAR__"
+        sedes_keys.append((unalloc_sh, "Sin Asignar / Corporativo", "SIN ASIGNAR"))
+        sede_data[unalloc_sh] = unalloc_map
+
+    accounts_51, accounts_52, accounts_53 = [], [], []
+    for code in all_codes:
+        tot_val = round(sum(sede_data[sh].get(code, 0.0) for sh, _, _ in sedes_keys), 2)
+        any_nonzero = abs(tot_val) > 0.001 or any(abs(sede_data[sh].get(code, 0.0)) > 0.001 for sh, _, _ in sedes_keys)
+        if not any_nonzero:
+            continue
+        item = (code, code_names.get(code, code), tot_val)
+        if code.startswith("51"):
+            accounts_51.append(item)
+        elif code.startswith("52"):
+            accounts_52.append(item)
+        else:
+            accounts_53.append(item)
+
+    accounts_51.sort(key=lambda x: x[0])
+    accounts_52.sort(key=lambda x: x[0])
+    accounts_53.sort(key=lambda x: x[0])
+
+    # Totales consolidados y por sede (sin intereses 53052001)
+    total_all = round(sum(x[2] for x in (accounts_51 + accounts_52 + accounts_53)), 2)
+    intereses_deuda = round(sum(x[2] for x in accounts_53 if x[0] == "53052001"), 2)
+    gastos_sin_int = round(total_all - intereses_deuda, 2)
+
+    gastos_por_sede = {}
+    for sh, d_nom, _ in sedes_keys:
+        s_tot = round(sum(sede_data[sh].get(c, 0.0) for c, _, _ in (accounts_51 + accounts_52 + accounts_53)), 2)
+        s_int = round(sede_data[sh].get("53052001", 0.0), 2)
+        gastos_por_sede[d_nom] = round(gastos_por_sede.get(d_nom, 0.0) + (s_tot - s_int), 2)
+
+    return {
+        "accounts_51": accounts_51,
+        "accounts_52": accounts_52,
+        "accounts_53": accounts_53,
+        "sede_data": sede_data,
+        "sedes_keys": sedes_keys,  # lista de (sh_key, display_name, canonical_key)
+        "total_gastos": total_all,
+        "intereses_deuda": intereses_deuda,
+        "gastos_sin_int": gastos_sin_int,
+        "gastos_por_sede": gastos_por_sede,
+    }
+
+
 def _detectar_periodo(ruta_entrada=None, ruta_gastos=None, ruta_tb=None):
     """
     Detecta automáticamente el período o mes contable a partir de los nombres de archivo
@@ -3569,7 +3852,8 @@ def _detectar_periodo(ruta_entrada=None, ruta_gastos=None, ruta_tb=None):
         'ENE': 'ENERO', 'FEB': 'FEBRERO', 'MAR': 'MARZO', 'ABR': 'ABRIL',
         'MAY': 'MAYO', 'JUN': 'JUNIO', 'JUL': 'JULIO', 'AGO': 'AGOSTO', 'SEP': 'SEPTIEMBRE'
     }
-    all_text = " ".join([os.path.basename(p or "") for p in [ruta_entrada, ruta_gastos, ruta_tb]]).upper()
+    raw_text = " ".join([os.path.basename(p or "") for p in [ruta_entrada, ruta_gastos, ruta_tb]]).upper()
+    all_text = re.sub(r'[_\-\.\(\)]+', ' ', raw_text)
     match_yr = re.search(r'\b(202\d)\b', all_text)
     year_str = match_yr.group(1) if match_yr else "2026"
     for k, v in meses_map.items():
@@ -3604,7 +3888,13 @@ def _style_pastel_gastos(ws, accounts_51, accounts_52, accounts_53, sede_data, s
     subtotal_border = Border(left=border_dark, right=border_dark, top=border_dark, bottom=border_dark)
     total_border = Border(left=border_dark, right=border_dark, top=border_dark, bottom=border_double_bottom)
 
-    headers = ['Código', 'Concepto', 'Consolidado', 'San José', 'Granada Mobility', 'San Martín', 'Villavicencio', 'Puerto Inírida', 'Granada TVS', 'Carreño']
+    # Soportar tuplas de 2 o 3 elementos en sedes_keys: (sh_key, display_name[, canonical_key])
+    sedes_norm = [(s[0], s[1]) for s in sedes_keys]
+    n_sedes = len(sedes_norm)
+    last_col_idx = 3 + n_sedes  # Col 3 = Consolidado; Cols 4..last_col_idx = sedes dinámicas
+    last_col_let = get_column_letter(last_col_idx) if n_sedes > 0 else 'C'
+
+    headers = ['Código', 'Concepto', 'Consolidado'] + [d_nom for _, d_nom in sedes_norm]
     for c_idx, h in enumerate(headers, 1):
         cell = ws.cell(row=1, column=c_idx, value=h)
         cell.font = f_header; cell.fill = fill_header; cell.border = Border(left=border_dark, right=border_dark, top=border_dark, bottom=border_dark)
@@ -3612,91 +3902,52 @@ def _style_pastel_gastos(ws, accounts_51, accounts_52, accounts_53, sede_data, s
     ws.row_dimensions[1].height = 28
     curr_row = 2
 
-    # 51
-    r_sub_51 = curr_row
-    ws.cell(row=r_sub_51, column=2, value='Administrativo').font = f_subtotal; ws.cell(row=r_sub_51, column=2).fill = fill_subtotal
-    ws.row_dimensions[r_sub_51].height = 24
-    curr_row += 1; start_51 = curr_row
-    for idx_r, (code, name, _) in enumerate(accounts_51):
-        z_fill = fill_zebra_odd if idx_r % 2 == 1 else fill_zebra_even
-        ws.cell(row=curr_row, column=1, value=code).alignment = Alignment(horizontal='center', vertical='center')
-        ws.cell(row=curr_row, column=1).font = f_data; ws.cell(row=curr_row, column=1).fill = z_fill; ws.cell(row=curr_row, column=1).border = box_border
-        ws.cell(row=curr_row, column=2, value=name).alignment = Alignment(horizontal='left', vertical='center')
-        ws.cell(row=curr_row, column=2).font = f_data; ws.cell(row=curr_row, column=2).fill = z_fill; ws.cell(row=curr_row, column=2).border = box_border
-        c_cons = ws.cell(row=curr_row, column=3, value=f"=SUM(D{curr_row}:J{curr_row})")
-        c_cons.font = f_data_bold; c_cons.fill = z_fill; c_cons.alignment = Alignment(horizontal='right', vertical='center'); c_cons.number_format = '#,##0.00'; c_cons.border = box_border
-        for col_i, (s_sh, _) in enumerate(sedes_keys, 4):
-            val = round(sede_data[s_sh].get(code, 0.0), 2)
-            c = ws.cell(row=curr_row, column=col_i, value=val)
-            c.font = f_data; c.fill = z_fill; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'; c.border = box_border
-        ws.row_dimensions[curr_row].height = 20; curr_row += 1
-    end_51 = curr_row - 1
-    for c_i in range(3, 11):
-        c_let = get_column_letter(c_i)
-        c = ws.cell(row=r_sub_51, column=c_i, value=f"=SUM({c_let}{start_51}:{c_let}{end_51})")
-        c.font = f_subtotal; c.fill = fill_subtotal; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'; c.border = subtotal_border
-    for c_i in [1, 2]:
-        ws.cell(row=r_sub_51, column=c_i).fill = fill_subtotal; ws.cell(row=r_sub_51, column=c_i).border = subtotal_border
+    def _write_group(group_label, accounts_list, track_interest=False):
+        nonlocal curr_row
+        r_sub = curr_row
+        ws.cell(row=r_sub, column=2, value=group_label).font = f_subtotal
+        ws.cell(row=r_sub, column=2).fill = fill_subtotal
+        ws.row_dimensions[r_sub].height = 24
+        curr_row += 1
+        start_r = curr_row
+        found_int_row = None
 
-    # 52
-    r_sub_52 = curr_row
-    ws.cell(row=r_sub_52, column=2, value='Ventas').font = f_subtotal; ws.cell(row=r_sub_52, column=2).fill = fill_subtotal
-    ws.row_dimensions[r_sub_52].height = 24
-    curr_row += 1; start_52 = curr_row
-    for idx_r, (code, name, _) in enumerate(accounts_52):
-        z_fill = fill_zebra_odd if idx_r % 2 == 1 else fill_zebra_even
-        ws.cell(row=curr_row, column=1, value=code).alignment = Alignment(horizontal='center', vertical='center')
-        ws.cell(row=curr_row, column=1).font = f_data; ws.cell(row=curr_row, column=1).fill = z_fill; ws.cell(row=curr_row, column=1).border = box_border
-        ws.cell(row=curr_row, column=2, value=name).alignment = Alignment(horizontal='left', vertical='center')
-        ws.cell(row=curr_row, column=2).font = f_data; ws.cell(row=curr_row, column=2).fill = z_fill; ws.cell(row=curr_row, column=2).border = box_border
-        c_cons = ws.cell(row=curr_row, column=3, value=f"=SUM(D{curr_row}:J{curr_row})")
-        c_cons.font = f_data_bold; c_cons.fill = z_fill; c_cons.alignment = Alignment(horizontal='right', vertical='center'); c_cons.number_format = '#,##0.00'; c_cons.border = box_border
-        for col_i, (s_sh, _) in enumerate(sedes_keys, 4):
-            val = round(sede_data[s_sh].get(code, 0.0), 2)
-            c = ws.cell(row=curr_row, column=col_i, value=val)
-            c.font = f_data; c.fill = z_fill; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'; c.border = box_border
-        ws.row_dimensions[curr_row].height = 20; curr_row += 1
-    end_52 = curr_row - 1
-    for c_i in range(3, 11):
-        c_let = get_column_letter(c_i)
-        c = ws.cell(row=r_sub_52, column=c_i, value=f"=SUM({c_let}{start_52}:{c_let}{end_52})")
-        c.font = f_subtotal; c.fill = fill_subtotal; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'; c.border = subtotal_border
-    for c_i in [1, 2]:
-        ws.cell(row=r_sub_52, column=c_i).fill = fill_subtotal; ws.cell(row=r_sub_52, column=c_i).border = subtotal_border
+        for idx_r, (code, name, _) in enumerate(accounts_list):
+            if track_interest and code == '53052001':
+                found_int_row = curr_row
+            z_fill = fill_zebra_odd if idx_r % 2 == 1 else fill_zebra_even
+            ws.cell(row=curr_row, column=1, value=code).alignment = Alignment(horizontal='center', vertical='center')
+            ws.cell(row=curr_row, column=1).font = f_data; ws.cell(row=curr_row, column=1).fill = z_fill; ws.cell(row=curr_row, column=1).border = box_border
+            ws.cell(row=curr_row, column=2, value=name).alignment = Alignment(horizontal='left', vertical='center')
+            ws.cell(row=curr_row, column=2).font = f_data; ws.cell(row=curr_row, column=2).fill = z_fill; ws.cell(row=curr_row, column=2).border = box_border
+            cons_formula = f"=SUM(D{curr_row}:{last_col_let}{curr_row})" if n_sedes > 0 else 0.0
+            c_cons = ws.cell(row=curr_row, column=3, value=cons_formula)
+            c_cons.font = f_data_bold; c_cons.fill = z_fill; c_cons.alignment = Alignment(horizontal='right', vertical='center'); c_cons.number_format = '#,##0.00'; c_cons.border = box_border
+            for col_i, (s_sh, _) in enumerate(sedes_norm, 4):
+                val = round(sede_data.get(s_sh, {}).get(code, 0.0), 2)
+                c = ws.cell(row=curr_row, column=col_i, value=val)
+                c.font = f_data; c.fill = z_fill; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'; c.border = box_border
+            ws.row_dimensions[curr_row].height = 20
+            curr_row += 1
 
-    # 53
-    r_sub_53 = curr_row
-    ws.cell(row=r_sub_53, column=2, value='Financieros').font = f_subtotal; ws.cell(row=r_sub_53, column=2).fill = fill_subtotal
-    ws.row_dimensions[r_sub_53].height = 24
-    curr_row += 1; start_53 = curr_row
-    row_int = None
-    for idx_r, (code, name, _) in enumerate(accounts_53):
-        if code == '53052001':
-            row_int = curr_row
-        z_fill = fill_zebra_odd if idx_r % 2 == 1 else fill_zebra_even
-        ws.cell(row=curr_row, column=1, value=code).alignment = Alignment(horizontal='center', vertical='center')
-        ws.cell(row=curr_row, column=1).font = f_data; ws.cell(row=curr_row, column=1).fill = z_fill; ws.cell(row=curr_row, column=1).border = box_border
-        ws.cell(row=curr_row, column=2, value=name).alignment = Alignment(horizontal='left', vertical='center')
-        ws.cell(row=curr_row, column=2).font = f_data; ws.cell(row=curr_row, column=2).fill = z_fill; ws.cell(row=curr_row, column=2).border = box_border
-        c_cons = ws.cell(row=curr_row, column=3, value=f"=SUM(D{curr_row}:J{curr_row})")
-        c_cons.font = f_data_bold; c_cons.fill = z_fill; c_cons.alignment = Alignment(horizontal='right', vertical='center'); c_cons.number_format = '#,##0.00'; c_cons.border = box_border
-        for col_i, (s_sh, _) in enumerate(sedes_keys, 4):
-            val = round(sede_data[s_sh].get(code, 0.0), 2)
-            c = ws.cell(row=curr_row, column=col_i, value=val)
-            c.font = f_data; c.fill = z_fill; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'; c.border = box_border
-        ws.row_dimensions[curr_row].height = 20; curr_row += 1
-    end_53 = curr_row - 1
-    for c_i in range(3, 11):
-        c_let = get_column_letter(c_i)
-        c = ws.cell(row=r_sub_53, column=c_i, value=f"=SUM({c_let}{start_53}:{c_let}{end_53})")
-        c.font = f_subtotal; c.fill = fill_subtotal; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'; c.border = subtotal_border
-    for c_i in [1, 2]:
-        ws.cell(row=r_sub_53, column=c_i).fill = fill_subtotal; ws.cell(row=r_sub_53, column=c_i).border = subtotal_border
+        end_r = curr_row - 1
+        for c_i in range(3, last_col_idx + 1):
+            c_let = get_column_letter(c_i)
+            sub_val = f"=SUM({c_let}{start_r}:{c_let}{end_r})" if end_r >= start_r else 0.0
+            c = ws.cell(row=r_sub, column=c_i, value=sub_val)
+            c.font = f_subtotal; c.fill = fill_subtotal; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'; c.border = subtotal_border
+        for c_i in [1, 2]:
+            ws.cell(row=r_sub, column=c_i).fill = fill_subtotal; ws.cell(row=r_sub, column=c_i).border = subtotal_border
+        return r_sub, found_int_row
+
+    r_sub_51, _ = _write_group('Administrativo', accounts_51, track_interest=False)
+    r_sub_52, _ = _write_group('Ventas', accounts_52, track_interest=False)
+    r_sub_53, row_int = _write_group('Financieros', accounts_53, track_interest=True)
 
     # Total Row
     r_total = curr_row
     ws.cell(row=r_total, column=2, value='Total').font = f_total; ws.cell(row=r_total, column=2).fill = fill_total; ws.row_dimensions[r_total].height = 26
-    for c_i in range(3, 11):
+    for c_i in range(3, last_col_idx + 1):
         c_let = get_column_letter(c_i)
         c = ws.cell(row=r_total, column=c_i, value=f"=+{c_let}{r_sub_51}+{c_let}{r_sub_52}+{c_let}{r_sub_53}")
         c.font = f_total; c.fill = fill_total; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'; c.border = total_border
@@ -3707,7 +3958,7 @@ def _style_pastel_gastos(ws, accounts_51, accounts_52, accounts_53, sede_data, s
     # Sin interes
     r_sin_int = curr_row
     ws.cell(row=r_sin_int, column=2, value='Gastos por sede sin interes').font = f_sin_int; ws.cell(row=r_sin_int, column=2).fill = fill_sin_int; ws.row_dimensions[r_sin_int].height = 24
-    for c_i in range(3, 11):
+    for c_i in range(3, last_col_idx + 1):
         c_let = get_column_letter(c_i)
         if row_int:
             c = ws.cell(row=r_sin_int, column=c_i, value=f"=+{c_let}{r_total}-{c_let}{row_int}")
@@ -3721,16 +3972,18 @@ def _style_pastel_gastos(ws, accounts_51, accounts_52, accounts_53, sede_data, s
     # %
     r_pct = curr_row
     ws.cell(row=r_pct, column=2, value='%').font = f_pct; ws.cell(row=r_pct, column=2).fill = fill_pct; ws.row_dimensions[r_pct].height = 24
-    for c_i in range(3, 11):
+    for c_i in range(3, last_col_idx + 1):
         c_let = get_column_letter(c_i)
-        c = ws.cell(row=r_pct, column=c_i, value=f"=+100*{c_let}{r_sin_int}/$C${r_sin_int}")
+        c = ws.cell(row=r_pct, column=c_i, value=f"=IFERROR(100*{c_let}{r_sin_int}/$C${r_sin_int},0)")
         c.font = f_pct; c.fill = fill_pct; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '0.00"%"'; c.border = subtotal_border
     for c_i in [1, 2]:
         ws.cell(row=r_pct, column=c_i).fill = fill_pct; ws.cell(row=r_pct, column=c_i).border = subtotal_border
 
-    widths = {'A': 14, 'B': 48, 'C': 22, 'D': 20, 'E': 20, 'F': 20, 'G': 20, 'H': 20, 'I': 20, 'J': 20}
-    for col_l, w in widths.items():
-        ws.column_dimensions[col_l].width = w
+    ws.column_dimensions['A'].width = 14
+    ws.column_dimensions['B'].width = 48
+    ws.column_dimensions['C'].width = 22
+    for c_i in range(4, last_col_idx + 1):
+        ws.column_dimensions[get_column_letter(c_i)].width = 22
     ws.views.sheetView[0].showGridLines = True
     return r_sub_51, r_sub_52, r_sub_53, r_total, r_sin_int, row_int
 
@@ -3747,7 +4000,9 @@ def _style_pastel_utilidad(
     tot_sed_r=14,
     tot_s3_costo_row=47,
     periodo_label="PERÍODO ACTUAL",
-    sede_row_map=None
+    sede_row_map=None,
+    sedes_keys=None,
+    has_tb_sheet=True
 ):
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
@@ -3776,6 +4031,29 @@ def _style_pastel_utilidad(
     total_border = Border(left=border_dark, right=border_dark, top=border_dark, bottom=border_double_bottom)
     net_border = Border(left=border_dark, right=border_dark, top=border_dark, bottom=border_double_bottom)
 
+    # Sedes dinámicas (cada elemento: (sh_key, display_name, canonical_key))
+    if not sedes_keys:
+        sedes_dyn = [
+            ('San jose', 'San José', 'SAN JOSE'),
+            ('GRANADA MOBILITY', 'Granada Mobility', 'GRANADA MOBILITY'),
+            ('SAN MARTIN', 'San Martín', 'SAN MARTIN'),
+            ('VILLAVICENCIO', 'Villavicencio', 'VILLAVICENCIO'),
+            ('PUERTO INIRIDA', 'Puerto Inírida', 'INIRIDA'),
+            ('GRANADA TVS', 'Granada TVS', 'GRANADA TVS'),
+        ]
+    else:
+        sedes_dyn = []
+        for s in sedes_keys:
+            if len(s) >= 3:
+                sedes_dyn.append((s[0], s[1], s[2]))
+            else:
+                ck, dn = _normalizar_nombre_sede(s[1])
+                sedes_dyn.append((s[0], s[1], ck))
+
+    n_sedes = len(sedes_dyn)
+    cons_col_idx = 3 + n_sedes  # Col 3..3+n_sedes-1 = sedes; Col 3+n_sedes = Consolidado
+    cons_col_let = get_column_letter(cons_col_idx)
+
     # 1. ENCABEZADO GERENCIAL
     ws.cell(row=2, column=2, value="CH INVERSIONES COLOMBIA S.A.S ZOMAC | NIT 901.368.587-8").font = f_title
     ws.cell(row=3, column=2, value=f"ESTADO DE RESULTADOS INTEGRAL Y CONTROL GERENCIAL DE GASTOS - {periodo_label}").font = f_subtitle
@@ -3789,16 +4067,19 @@ def _style_pastel_utilidad(
         c.alignment = Alignment(horizontal='left' if col_i in [2, 5] else ('right' if col_i == 3 else 'center'), vertical='center')
     ws.row_dimensions[r_t1_hdr].height = 26
 
+    f_costo_61 = f"=-'Otros Ingresos y Balance'!F{tot_s3_costo_row}" if (has_tb_sheet and tot_s3_costo_row) else 0.0
+    f_int_val = f"=-'{sh_gastos_name}'!C{r_int_gastos}" if r_int_gastos else 0.0
+
     t1_rows = [
-        (6, 'Ingresos Operacionales Brutos', f"='Consolidado por Sede'!I{tot_sed_r}", '=C6/$C$8', 'Consolidado de Facturación Comercial Bruta', f_regular, None, box_border),
-        (7, '(-) Devoluciones en Ventas y Notas Crédito (4175)', f"='Consolidado por Sede'!L{tot_sed_r}", '=C7/$C$8', 'Notas Crédito Efectivas en Ventas', f_regular, None, box_border),
-        (8, '(=) INGRESOS OPERACIONALES NETOS', '=+C6+C7', '=C8/$C$8', 'Facturación Comercial Neta Efectiva', f_bold, fill_ice_blue, subtotal_border),
-        (9, '(-) Costo de Ventas (Grupo 61 Odoo)', f"=-'Otros Ingresos y Balance'!F{tot_s3_costo_row}", '=C9/$C$8', 'Auditoría Forense Cuentas 61 Balance Odoo', f_regular, None, box_border),
-        (10, '(=) UTILIDAD BRUTA OPERACIONAL', '=+C8+C9', '=C10/$C$8', 'Margen Bruto de Comercialización', f_bold, fill_periwinkle, subtotal_border),
-        (11, '(-) Gastos Operacionales (sin intereses)', f"=-'{sh_gastos_name}'!C{r_sin_int_gastos}", '=C11/$C$8', f'Clase 5 Administración y Ventas ({sh_gastos_name})', f_regular, None, box_border),
-        (12, '(=) UTILIDAD OPERACIONAL', '=+C10+C11', '=C12/$C$8', 'Resultado Operacional del Ejercicio', f_op_bold, fill_mint, subtotal_border),
-        (13, '(-) Intereses Financieros (Cuenta 53052001)', f"=-'{sh_gastos_name}'!C{r_int_gastos}", '=C13/$C$8', 'Gastos Financieros de Deuda (Cuenta 53052001)', f_int_bold, fill_blush, subtotal_border),
-        (14, '(=) UTILIDAD / RESULTADO NETO', '=+C12+C13', '=C14/$C$8', 'Utilidad Neta Final del Ejercicio', f_net_bold, fill_net, net_border),
+        (6, 'Ingresos Operacionales Brutos', f"='Consolidado por Sede'!I{tot_sed_r}", '=IFERROR(C6/$C$8,0)', 'Consolidado de Facturación Comercial Bruta', f_regular, None, box_border),
+        (7, '(-) Devoluciones en Ventas y Notas Crédito (4175)', f"='Consolidado por Sede'!L{tot_sed_r}", '=IFERROR(C7/$C$8,0)', 'Notas Crédito Efectivas en Ventas', f_regular, None, box_border),
+        (8, '(=) INGRESOS OPERACIONALES NETOS', '=+C6+C7', '=IFERROR(C8/$C$8,0)', 'Facturación Comercial Neta Efectiva', f_bold, fill_ice_blue, subtotal_border),
+        (9, '(-) Costo de Ventas (Grupo 61 Odoo)', f_costo_61, '=IFERROR(C9/$C$8,0)', 'Auditoría Forense Cuentas 61 Balance Odoo', f_regular, None, box_border),
+        (10, '(=) UTILIDAD BRUTA OPERACIONAL', '=+C8+C9', '=IFERROR(C10/$C$8,0)', 'Margen Bruto de Comercialización', f_bold, fill_periwinkle, subtotal_border),
+        (11, '(-) Gastos Operacionales (sin intereses)', f"=-'{sh_gastos_name}'!C{r_sin_int_gastos}", '=IFERROR(C11/$C$8,0)', f'Clase 5 Administración y Ventas ({sh_gastos_name})', f_regular, None, box_border),
+        (12, '(=) UTILIDAD OPERACIONAL', '=+C10+C11', '=IFERROR(C12/$C$8,0)', 'Resultado Operacional del Ejercicio', f_op_bold, fill_mint, subtotal_border),
+        (13, '(-) Intereses Financieros (Cuenta 53052001)', f_int_val, '=IFERROR(C13/$C$8,0)', 'Gastos Financieros de Deuda (Cuenta 53052001)', f_int_bold, fill_blush, subtotal_border),
+        (14, '(=) UTILIDAD / RESULTADO NETO', '=+C12+C13', '=IFERROR(C14/$C$8,0)', 'Utilidad Neta Final del Ejercicio', f_net_bold, fill_net, net_border),
     ]
 
     for r_num, conc, f_val, f_pct, src, fn, fl, bd in t1_rows:
@@ -3811,6 +4092,20 @@ def _style_pastel_utilidad(
         if fl: c_p.fill = fl
         c_s = ws.cell(row=r_num, column=5, value=src); c_s.font = f_subtitle; c_s.border = bd; c_s.alignment = Alignment(horizontal='left', vertical='center')
         if fl: c_s.fill = fl
+        for col_x in (6, 7):
+            c_x = ws.cell(row=r_num, column=col_x); c_x.border = bd
+            if fl: c_x.fill = fl
+
+    # Columna 'ORIGEN / FUENTE CONTABLE' ocupa E:G para que el texto se lea completo
+    for r_num in range(5, 15):
+        c_h = ws.cell(row=r_num, column=5)
+        if r_num == 5:
+            for col_x in (6, 7):
+                c_x = ws.cell(row=5, column=col_x); c_x.fill = fill_slate; c_x.border = subtotal_border
+        ws.merge_cells(start_row=r_num, start_column=5, end_row=r_num, end_column=7)
+    for col_h in (3, 4):
+        ws.cell(row=5, column=col_h).alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    ws.row_dimensions[5].height = 34
 
     ws.cell(row=16, column=2, value="Nota de Auditoría Contable: Todas las cifras de este Estado de Resultados provienen 100% de fórmulas vivas vinculadas a los balances y libros contables oficiales provistos. Cero supuestos, estimaciones o valores fijos.").font = f_subtitle
 
@@ -3821,19 +4116,26 @@ def _style_pastel_utilidad(
     ws.row_dimensions[r_t2_hdr-2].height = 20
     ws.row_dimensions[r_t2_hdr-1].height = 18
 
-    headers_t2 = ['Concepto de Gasto / Sede', 'San José', 'Granada Mobility', 'San Martín', 'Villavicencio', 'Puerto Inírida', 'Granada TVS', 'Carreño', 'Consolidado']
+    headers_t2 = ['Concepto de Gasto / Sede'] + [d_nom for _, d_nom, _ in sedes_dyn] + ['Consolidado']
     for idx, h in enumerate(headers_t2, 2):
         c = ws.cell(row=r_t2_hdr, column=idx, value=h); c.font = f_hdr; c.fill = fill_slate
         c.alignment = Alignment(horizontal='center' if idx != 2 else 'left', vertical='center')
         c.border = Border(left=border_dark, right=border_dark, top=border_dark, bottom=border_dark)
-    ws.row_dimensions[r_t2_hdr].height = 26
+    for idx in range(2, 3 + n_sedes + 1):
+        ws.cell(row=r_t2_hdr, column=idx).alignment = Alignment(horizontal='center' if idx != 2 else 'left', vertical='center', wrap_text=True)
+    ws.row_dimensions[r_t2_hdr].height = 34
 
-    col_map_gastos = {3: 'D', 4: 'E', 5: 'F', 6: 'G', 7: 'H', 8: 'I', 9: 'J', 10: 'C'}
+    # Mapa dinámico: col_i en Estado de Resultados -> columna correspondiente en 'Gastos por Centro Costo'
+    # En Gastos: Col C (3) = Consolidado, Cols D.. = sedes_dyn[0..n-1] (col 4 + i)
+    col_map_gastos = {}
+    for s_idx in range(n_sedes):
+        col_map_gastos[3 + s_idx] = get_column_letter(4 + s_idx)
+    col_map_gastos[cons_col_idx] = 'C'
 
     t2_lines = [
         (20, 'Gastos de Administración (Grupo 51)', r_sub_51, f_regular, None, box_border),
         (21, 'Gastos de Ventas (Grupo 52)', r_sub_52, f_regular, None, box_border),
-        (22, 'Gastos Financieros sin Intereses (Grupo 53)', r_sub_53, f_regular, None, box_border),
+        (22, 'Gastos Financieros (Grupo 53)', r_sub_53, f_regular, None, box_border),
         (23, '(=) Total Gastos Operacionales (sin intereses)', r_sin_int_gastos, f_bold, fill_ice_blue, subtotal_border),
         (24, '(-) Intereses de Deuda (Cuenta 53052001)', r_int_gastos, f_int_bold, fill_blush, subtotal_border),
         (25, '(=) TOTAL GASTOS CLASE 5', r_total_gastos, f_bold, fill_periwinkle, total_border),
@@ -3844,20 +4146,21 @@ def _style_pastel_utilidad(
         c_lbl = ws.cell(row=r_num, column=2, value=lbl)
         c_lbl.font = fn; c_lbl.border = bd; c_lbl.alignment = Alignment(horizontal='left', vertical='center')
         if fl: c_lbl.fill = fl
-        for col_i in range(3, 11):
+        for col_i in range(3, cons_col_idx + 1):
             g_col = col_map_gastos[col_i]
-            c = ws.cell(row=r_num, column=col_i, value=f"='{sh_gastos_name}'!{g_col}{g_row}")
+            val_cell = f"='{sh_gastos_name}'!{g_col}{g_row}" if g_row else 0.0
+            c = ws.cell(row=r_num, column=col_i, value=val_cell)
             c.font = fn; c.border = bd; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'
             if fl: c.fill = fl
 
     ws.row_dimensions[26].height = 21
     c_p_lbl = ws.cell(row=26, column=2, value='% Participación en el Gasto Total (Clase 5)')
     c_p_lbl.font = f_bold; c_p_lbl.border = subtotal_border; c_p_lbl.alignment = Alignment(horizontal='left', vertical='center')
-    for col_i in range(3, 10):
+    for col_i in range(3, cons_col_idx):
         col_l = get_column_letter(col_i)
-        c = ws.cell(row=26, column=col_i, value=f"=+{col_l}25/$J$25")
+        c = ws.cell(row=26, column=col_i, value=f"=IFERROR({col_l}25/${cons_col_let}$25,0)")
         c.font = f_bold; c.border = subtotal_border; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '0.00%'
-    c_tot_p = ws.cell(row=26, column=10, value="=IF($J$25=0,0,J25/$J$25)")
+    c_tot_p = ws.cell(row=26, column=cons_col_idx, value=f"=IF(${cons_col_let}$25=0,0,{cons_col_let}25/${cons_col_let}$25)")
     c_tot_p.font = f_bold; c_tot_p.border = subtotal_border; c_tot_p.alignment = Alignment(horizontal='right', vertical='center'); c_tot_p.number_format = '0.00%'
 
     # 4. TABLA 3: ANÁLISIS DE COBERTURA OPERACIONAL POR SEDE (VENTAS NETAS VS GASTOS CC)
@@ -3867,48 +4170,40 @@ def _style_pastel_utilidad(
     ws.row_dimensions[r_t3_hdr-2].height = 20
     ws.row_dimensions[r_t3_hdr-1].height = 18
 
-    headers_t3 = ['Línea de Análisis Operacional', 'San José', 'Granada Mobility', 'San Martín', 'Villavicencio', 'Puerto Inírida', 'Granada TVS', 'Carreño', 'Consolidado']
+    headers_t3 = ['Línea de Análisis Operacional'] + [d_nom for _, d_nom, _ in sedes_dyn] + ['Consolidado']
     for idx, h in enumerate(headers_t3, 2):
         c = ws.cell(row=r_t3_hdr, column=idx, value=h); c.font = f_hdr; c.fill = fill_slate
         c.alignment = Alignment(horizontal='center' if idx != 2 else 'left', vertical='center')
         c.border = Border(left=border_dark, right=border_dark, top=border_dark, bottom=border_dark)
-    ws.row_dimensions[r_t3_hdr].height = 26
+    for idx in range(2, 3 + n_sedes + 1):
+        ws.cell(row=r_t3_hdr, column=idx).alignment = Alignment(horizontal='center' if idx != 2 else 'left', vertical='center', wrap_text=True)
+    ws.row_dimensions[r_t3_hdr].height = 34
 
-    if not sede_row_map:
-        sede_row_map = {
-            "San Jose": 10,
-            "Granada Mobility": 8,
-            "San Martin": 11,
-            "Villavicencio": 12,
-            "Inirida": 9,
-            "Granada": 7,
-            "SIN ASIGNAR": 13,
-            "TOTAL": tot_sed_r
-        }
-
-    sede_t3_map = {
-        3: sede_row_map.get("San Jose", 10),
-        4: sede_row_map.get("Granada Mobility", 8),
-        5: sede_row_map.get("San Martin", 11),
-        6: sede_row_map.get("Villavicencio", 12),
-        7: sede_row_map.get("Inirida", 9),
-        8: sede_row_map.get("Granada", 7),
-        9: sede_row_map.get("SIN ASIGNAR", 13),
-        10: tot_sed_r
-    }
+    # Mapear filas reales de 'Consolidado por Sede' usando clave canónica (100% dinámico sin tildes ni supuestos)
+    canon_to_row = {}
+    if sede_row_map:
+        for k_s, r_s in sede_row_map.items():
+            if k_s == "TOTAL":
+                continue
+            ck, _ = _normalizar_nombre_sede(k_s)
+            canon_to_row[ck] = r_s
 
     ws.row_dimensions[31].height = 21
     c_f_lbl = ws.cell(row=31, column=2, value='Facturación Comercial Neta (Ventas)')
     c_f_lbl.font = f_bold; c_f_lbl.border = box_border; c_f_lbl.alignment = Alignment(horizontal='left', vertical='center')
-    for col_i in range(3, 11):
-        s_row = sede_t3_map[col_i]
-        c = ws.cell(row=31, column=col_i, value=f"='Consolidado por Sede'!M{s_row}")
+    for s_idx, (_, _, c_key) in enumerate(sedes_dyn):
+        col_i = 3 + s_idx
+        s_row = canon_to_row.get(c_key)
+        val_f = f"='Consolidado por Sede'!M{s_row}" if s_row else 0.0
+        c = ws.cell(row=31, column=col_i, value=val_f)
         c.font = f_bold; c.border = box_border; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'
+    c_f_tot = ws.cell(row=31, column=cons_col_idx, value=f"='Consolidado por Sede'!M{tot_sed_r}")
+    c_f_tot.font = f_bold; c_f_tot.border = box_border; c_f_tot.alignment = Alignment(horizontal='right', vertical='center'); c_f_tot.number_format = '#,##0.00'
 
     ws.row_dimensions[32].height = 21
     c_g_lbl = ws.cell(row=32, column=2, value='(-) Gastos Operacionales Sede (sin intereses)')
     c_g_lbl.font = f_regular; c_g_lbl.border = box_border; c_g_lbl.alignment = Alignment(horizontal='left', vertical='center')
-    for col_i in range(3, 11):
+    for col_i in range(3, cons_col_idx + 1):
         col_l = get_column_letter(col_i)
         c = ws.cell(row=32, column=col_i, value=f"=+{col_l}23")
         c.font = f_regular; c.border = box_border; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'
@@ -3916,24 +4211,25 @@ def _style_pastel_utilidad(
     ws.row_dimensions[33].height = 22
     c_m_lbl = ws.cell(row=33, column=2, value='(=) Margen de Cobertura Operacional Sede')
     c_m_lbl.font = f_op_bold; c_m_lbl.fill = fill_mint; c_m_lbl.border = subtotal_border; c_m_lbl.alignment = Alignment(horizontal='left', vertical='center')
-    for col_i in range(3, 11):
+    for col_i in range(3, cons_col_idx + 1):
         col_l = get_column_letter(col_i)
         c = ws.cell(row=33, column=col_i, value=f"=+{col_l}31-{col_l}32")
-        c.font = f_op_bold; c.fill = fill_mint; c.border = subtotal_border; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'
+        c.font = f_op_bold; c_m_lbl.fill = fill_mint; c.fill = fill_mint; c.border = subtotal_border; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '#,##0.00'
 
     ws.row_dimensions[34].height = 21
     c_mp_lbl = ws.cell(row=34, column=2, value='% Margen de Cobertura Operacional')
     c_mp_lbl.font = f_bold; c_mp_lbl.border = box_border; c_mp_lbl.alignment = Alignment(horizontal='left', vertical='center')
-    for col_i in range(3, 11):
+    for col_i in range(3, cons_col_idx + 1):
         col_l = get_column_letter(col_i)
-        c = ws.cell(row=34, column=col_i, value=f"=+{col_l}33/{col_l}31")
+        c = ws.cell(row=34, column=col_i, value=f"=IFERROR({col_l}33/{col_l}31,0)")
         c.font = f_bold; c.border = box_border; c.alignment = Alignment(horizontal='right', vertical='center'); c.number_format = '0.00%'
 
     ws.cell(row=36, column=2, value="Nota de Costos: El Costo de Ventas (Grupo 61) no se distribuye por sede en este cuadro porque en el Balance de Prueba de Odoo se registra de forma global para toda la empresa (ver fila 9 arriba y hoja 'Otros Ingresos y Balance'). Distribuirlo por sede sin un registro contable oficial sería una estimación no soportada.").font = f_subtitle
 
-    widths_util = {'A': 4, 'B': 46, 'C': 22, 'D': 22, 'E': 20, 'F': 20, 'G': 20, 'H': 20, 'I': 20, 'J': 24, 'K': 16}
-    for col_l, w in widths_util.items():
-        ws.column_dimensions[col_l].width = w
+    ws.column_dimensions['A'].width = 4
+    ws.column_dimensions['B'].width = 46
+    for col_i in range(3, cons_col_idx + 1):
+        ws.column_dimensions[get_column_letter(col_i)].width = 26
     ws.views.sheetView[0].showGridLines = False
 
 
@@ -3945,73 +4241,15 @@ def _adjuntar_hojas_gastos_y_utilidad(
     ruta_entrada=None,
     ruta_tb=None,
     sedes=None,
-    s_start=6
+    s_start=6,
+    tb_data=None
 ):
-    import openpyxl
-    sedes_keys = [
-        ('San jose', 'San José'),
-        ('GRANADA MOBILITY', 'Granada Mobility'),
-        ('SAN MARTIN', 'San Martín'),
-        ('VILLAVICENCIO', 'Villavicencio'),
-        ('PUERTO INIRIDA', 'Puerto Inírida'),
-        ('GRANADA TVS', 'Granada TVS'),
-        ('CARREÑO', 'Carreño')
-    ]
-    wb_source = openpyxl.load_workbook(ruta_gastos, read_only=True)
-    ws_c = wb_source['Consolidado']
-
-    # Cargar configuración dinámica de cuentas de gastos excluidas
-    cfg_vend = cargar_config_vendedores()
-    cuentas_excluidas = [str(x).strip() for x in cfg_vend.get("cuentas_excluidas_gastos", ["53152001"]) if str(x).strip()]
-
-    def _esta_excluida(c_code):
-        c_clean = str(c_code).strip()
-        # Seguridad inquebrantable: 53052001 (Intereses de Deuda) nunca debe excluirse
-        if c_clean == "53052001":
-            return False
-        for excl in cuentas_excluidas:
-            ex_clean = str(excl).strip()
-            if ex_clean and (c_clean == ex_clean or c_clean.startswith(ex_clean)):
-                return True
-        return False
-
-    accounts_51, accounts_52, accounts_53 = [], [], []
-    for row in ws_c.iter_rows(min_row=4, values_only=True):
-        code = str(row[0]).strip() if row[0] is not None else ''
-        name = str(row[1]).strip() if row[1] is not None else ''
-        deb = float(row[4]) if row[4] is not None else 0.0
-        cred = float(row[5]) if row[5] is not None else 0.0
-        if len(code) >= 6 and code.startswith('5'):
-            if _esta_excluida(code):
-                continue
-            net = deb - cred
-            item = (code, name, net)
-            if code.startswith('51'): accounts_51.append(item)
-            elif code.startswith('52'): accounts_52.append(item)
-            elif code.startswith('53'): accounts_53.append(item)
-    accounts_51.sort(key=lambda x: x[0]); accounts_52.sort(key=lambda x: x[0]); accounts_53.sort(key=lambda x: x[0])
-
-    sede_data = {s_sh: {} for s_sh, _ in sedes_keys}
-    for s_sh, _ in sedes_keys:
-        ws_s = wb_source[s_sh]
-        for row in ws_s.iter_rows(min_row=4, values_only=True):
-            code = str(row[0]).strip() if row[0] is not None else ''
-            deb = float(row[4]) if row[4] is not None else 0.0
-            cred = float(row[5]) if row[5] is not None else 0.0
-            if len(code) >= 6 and code.startswith('5'):
-                if _esta_excluida(code):
-                    continue
-                sede_data[s_sh][code] = sede_data[s_sh].get(code, 0.0) + (deb - cred)
-    wb_source.close()
-
-    for code, name, c_net in (accounts_51 + accounts_52 + accounts_53):
-        s_sum = sum(sede_data[s_sh].get(code, 0.0) for s_sh, _ in sedes_keys)
-        diff = round(c_net - s_sum, 2)
-        if abs(diff) > 0.001:
-            if code in ['53052006', '51952501']:
-                sede_data['San jose'][code] = sede_data['San jose'].get(code, 0.0) + diff
-            else:
-                sede_data['VILLAVICENCIO'][code] = sede_data['VILLAVICENCIO'].get(code, 0.0) + diff
+    datos_g = _leer_libro_gastos_por_cc(ruta_gastos, ruta_tb=ruta_tb, tb_data=tb_data)
+    accounts_51 = datos_g["accounts_51"]
+    accounts_52 = datos_g["accounts_52"]
+    accounts_53 = datos_g["accounts_53"]
+    sede_data = datos_g["sede_data"]
+    sedes_keys = datos_g["sedes_keys"]
 
     # Detectar período dinámico
     periodo_label = _detectar_periodo(ruta_entrada, ruta_gastos, ruta_tb)
@@ -4051,12 +4289,14 @@ def _adjuntar_hojas_gastos_y_utilidad(
         tot_sed_r=tot_sed_r,
         tot_s3_costo_row=tot_s3_costo_row,
         periodo_label=periodo_label,
-        sede_row_map=sede_row_map
+        sede_row_map=sede_row_map,
+        sedes_keys=sedes_keys,
+        has_tb_sheet=("Otros Ingresos y Balance" in wb.sheetnames)
     )
 
 
 
-def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento_nc=None, ruta_tb=None, ruta_gastos=None):
+def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento_nc=None, ruta_tb=None, ruta_gastos=None, solo_metricas=False):
     """
     Lee el archivo de Asiento Contable de Ventas (o informe de facturas emitidas),
     aplica la configuración dinámica de Vendedores Especiales (Repuestos y Jaime) por Centro de Costo,
@@ -4072,11 +4312,12 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
 
-    if not ruta_salida:
-        dir_name = os.path.dirname(ruta_entrada) or "."
-        ruta_salida = os.path.join(dir_name, "Informe_Ventas_Por_Centro_Costo.xlsx")
+    if not solo_metricas:
+        if not ruta_salida:
+            dir_name = os.path.dirname(ruta_entrada) or "."
+            ruta_salida = os.path.join(dir_name, "Informe_Ventas_Por_Centro_Costo.xlsx")
 
-    ruta_salida = _asegurar_ruta_disponible(ruta_salida)
+        ruta_salida = _asegurar_ruta_disponible(ruta_salida)
 
     # Cargar configuración dinámica de vendedores especiales
     cfg_vend = cargar_config_vendedores()
@@ -4546,6 +4787,59 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
             "is_nc": is_nc, "ref_fact": ref_fact, "cat_asignada": cat_asignada, "linea": linea,
             "cuenta_puc": cuenta_puc, "nombre_cuenta_puc": nombre_cuenta_puc
         })
+
+    if solo_metricas:
+        ing_brutos_op = 0.0
+        dev_op = 0.0
+        ventas_por_sede_op = {}
+        ventas_netas_sede_op = {}
+        ingresos_reales_4135_bruto = 0.0
+        for rd in processed_rows:
+            if str(rd.get("est_pago") or "").strip().lower() == "cancelado":
+                continue
+            cat_a = str(rd.get("cat_asignada") or "")
+            is_nc_r = bool(rd.get("is_nc"))
+            is_nd_r = cat_a.startswith("NOTA DÉBITO")
+            _, cc_disp = _normalizar_nombre_sede(rd.get("cc"))
+            base_r = float(rd.get("base") or 0.0)
+            tot_r = float(rd.get("tot") or 0.0)
+            if is_nc_r:
+                dev_op += abs(base_r)
+                ventas_netas_sede_op[cc_disp] = ventas_netas_sede_op.get(cc_disp, 0.0) - abs(base_r)
+            elif not is_nd_r:
+                # Regla idéntica a 'Consolidado por Sede' (Col C..H -> Col I Total Ventas Brutas)
+                if cat_a in ("LIQUIDACIÓN TALLER", "ARRIENDO UMA"):
+                    vb_r = base_r
+                elif cat_a.startswith("CESANTÍAS") or cat_a.startswith("OTROS INGRESOS"):
+                    vb_r = 0.0
+                elif cat_a == "TRANSPORTE" and tb_data is not None:
+                    # En 'Consolidado por Sede', Col F trae 41450501 del TB y se descuenta de Col C (C+F = Vehículos Generales),
+                    # por lo que la fila con cat_a=="TRANSPORTE" no se suma aparte cuando hay Balance.
+                    vb_r = 0.0
+                else:
+                    vb_r = tot_r
+                if vb_r != 0.0:
+                    ing_brutos_op += vb_r
+                    ventas_por_sede_op[cc_disp] = ventas_por_sede_op.get(cc_disp, 0.0) + vb_r
+                    ventas_netas_sede_op[cc_disp] = ventas_netas_sede_op.get(cc_disp, 0.0) + vb_r
+                if cat_a in ("VEHÍCULOS GENERALES", "VEHÍCULOS JAIME", "REPUESTOS"):
+                    ingresos_reales_4135_bruto += vb_r
+        # Restar fletes 41450501 de ingresos_reales_4135 (idéntico a 'Consolidado por Sede' Col C = SUMIFS - F)
+        fletes_4145_tot = 0.0
+        if tb_data and tb_data.get("fletes_por_sede"):
+            fletes_4145_tot = sum(float(v or 0.0) for v in tb_data["fletes_por_sede"].values())
+        elif tb_data and tb_data.get("cuentas", {}).get("41450501"):
+            c_fl = tb_data["cuentas"]["41450501"]
+            fletes_4145_tot = float(c_fl.get("credit", 0.0)) - float(c_fl.get("debit", 0.0))
+        ingresos_reales_4135 = max(0.0, ingresos_reales_4135_bruto - fletes_4145_tot)
+        return {
+            "ingresos_brutos": round(ing_brutos_op, 2),
+            "devoluciones": round(dev_op, 2),
+            "ventas_por_sede": {k: round(v, 2) for k, v in ventas_por_sede_op.items()},
+            "ventas_netas_por_sede": {k: round(v, 2) for k, v in ventas_netas_sede_op.items()},
+            "ingresos_reales_4135": round(ingresos_reales_4135, 2),
+            "tb_data": tb_data,
+        }
 
     # Estilos y formatos
     wb = openpyxl.Workbook()
@@ -5805,14 +6099,23 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
             input_dir = os.path.dirname(os.path.abspath(ruta_entrada))
             tb_dir = os.path.dirname(os.path.abspath(ruta_tb)) if ruta_tb else input_dir
             search_dirs = [input_dir, tb_dir, os.path.join(input_dir, "..", "NUEVAS VERSION")]
+            cand_preferido = None
+            cand_gasto = None
             for s_dir in search_dirs:
                 if os.path.exists(s_dir):
                     for f in os.listdir(s_dir):
-                        if f.lower().endswith(".xlsx") and "gasto" in f.lower() and "centro" in f.lower():
-                            ruta_gastos = os.path.join(s_dir, f)
-                            break
-                if ruta_gastos and os.path.exists(ruta_gastos):
+                        fl = f.lower()
+                        if fl.startswith("~$") or fl.startswith("informe_") or fl.startswith("informe "):
+                            continue
+                        if fl.endswith(".xlsx") and "gasto" in fl:
+                            full_f = os.path.join(s_dir, f)
+                            if "centro" in fl and not cand_preferido:
+                                cand_preferido = full_f
+                            elif not cand_gasto:
+                                cand_gasto = full_f
+                if cand_preferido:
                     break
+            ruta_gastos = cand_preferido or cand_gasto
         if ruta_gastos and os.path.exists(ruta_gastos):
             _adjuntar_hojas_gastos_y_utilidad(
                 wb,
@@ -5822,7 +6125,8 @@ def procesar_informe_ventas_asiento(ruta_entrada, ruta_salida=None, ruta_asiento
                 ruta_entrada=ruta_entrada,
                 ruta_tb=ruta_tb,
                 sedes=sedes,
-                s_start=s_start
+                s_start=s_start,
+                tb_data=tb_data
             )
     except Exception as e_gastos:
         print(f"Nota: No se adjuntaron hojas de gastos: {e_gastos}")
@@ -5926,7 +6230,7 @@ def auto_detectar_meses_en_carpeta(ruta_carpeta):
     }
 
     def _detectar_mes_nom(texto):
-        t_up = texto.upper()
+        t_up = re.sub(r'[_\-\.\(\)]+', ' ', texto.upper())
         m_yr = re.search(r'\b(202\d)\b', t_up)
         yr = m_yr.group(1) if m_yr else '2026'
         for m in meses_keys:
@@ -5968,11 +6272,54 @@ def auto_detectar_meses_en_carpeta(ruta_carpeta):
                 if tb_file: periodos_dict[p_name]['balance'] = tb_file
                 if g_file: periodos_dict[p_name]['gastos'] = g_file
 
+    def _detectar_mes_desde_excel_ventas(ruta_xlsx):
+        """Si un archivo Asiento contable no trae mes en el nombre, lee las fechas internas."""
+        import openpyxl, datetime
+        meses_num = {
+            1: 'ENERO', 2: 'FEBRERO', 3: 'MARZO', 4: 'ABRIL', 5: 'MAYO', 6: 'JUNIO',
+            7: 'JULIO', 8: 'AGOSTO', 9: 'SEPTIEMBRE', 10: 'OCTUBRE', 11: 'NOVIEMBRE', 12: 'DICIEMBRE'
+        }
+        try:
+            wb_tmp = openpyxl.load_workbook(ruta_xlsx, read_only=True, data_only=True)
+            ws_tmp = wb_tmp.active
+            conteo = {}
+            for r_i, row in enumerate(ws_tmp.iter_rows(min_row=1, max_row=60, values_only=True), 1):
+                if r_i == 1:
+                    continue
+                for val in row[:8]:
+                    dt = None
+                    if isinstance(val, (datetime.datetime, datetime.date)):
+                        dt = val
+                    elif isinstance(val, str):
+                        m_d = re.search(r'(202\d)[\-/](\d{1,2})[\-/](\d{1,2})', val)
+                        if m_d:
+                            yr_i, mo_i = int(m_d.group(1)), int(m_d.group(2))
+                            if 1 <= mo_i <= 12:
+                                key_ym = f"{meses_num[mo_i]} {yr_i}"
+                                conteo[key_ym] = conteo.get(key_ym, 0) + 1
+                                break
+                    if dt and 2020 <= dt.year <= 2035:
+                        key_ym = f"{meses_num[dt.month]} {dt.year}"
+                        conteo[key_ym] = conteo.get(key_ym, 0) + 1
+                        break
+            wb_tmp.close()
+            if conteo:
+                return max(conteo.items(), key=lambda x: x[1])[0]
+        except Exception:
+            pass
+        return None
+
     files_root = [os.path.join(ruta_carpeta, f) for f in os.listdir(ruta_carpeta) if f.endswith(('.xlsx', '.xls')) and not f.startswith('~$')]
     files_root_src = [f for f in files_root if not any(x in os.path.basename(f).lower() for x in ignored)]
+    unmatched_root_sales = []
     for f in files_root_src:
         fn = os.path.basename(f).lower()
         m_name = _detectar_mes_nom(fn)
+        if not m_name and ('asiento' in fn or 'account.move' in fn or 'venta' in fn):
+            m_name = _detectar_mes_desde_excel_ventas(f)
+            if not m_name:
+                unmatched_root_sales.append(f)
+                continue
         if not m_name:
             continue
         if m_name not in periodos_dict:
@@ -5981,6 +6328,12 @@ def auto_detectar_meses_en_carpeta(ruta_carpeta):
         if 'gasto' in fn: periodos_dict[m_name]['gastos'] = f
         elif 'trial_balance' in fn or 'balance' in fn: periodos_dict[m_name]['balance'] = f
         elif 'asiento' in fn or 'account.move' in fn or 'venta' in fn: periodos_dict[m_name]['ventas'] = f
+
+    # Si quedó un archivo de ventas sin mes en la raíz y solo hay 1 período en la raíz, asociarlo
+    if unmatched_root_sales:
+        root_periods = [k for k, v in periodos_dict.items() if v.get('carpeta') == ruta_carpeta and not v.get('ventas')]
+        if len(root_periods) == 1:
+            periodos_dict[root_periods[0]]['ventas'] = unmatched_root_sales[0]
 
     mes_order = {m: idx for idx, m in enumerate(meses_keys)}
     def _sort_key(p_item):
@@ -5997,7 +6350,10 @@ def auto_detectar_meses_en_carpeta(ruta_carpeta):
 
 def extraer_metricas_periodo(ruta_ventas=None, ruta_tb=None, ruta_gastos=None, periodo_nombre=None):
     """
-    Extrae de forma analítica y forense las métricas financieras de un período contable.
+    Extrae de forma analítica y forense las métricas financieras de un período contable,
+    usando exactamente las mismas reglas dinámicas del informe individual (Base Imponible sin IVA,
+    exclusión de Cancelados, Balance Odoo con 4275* y Costo 61, y Gastos por Centro de Costo
+    dinámicos sin nombres fijos ni triple conteo).
     """
     import os, openpyxl
 
@@ -6005,43 +6361,24 @@ def extraer_metricas_periodo(ruta_ventas=None, ruta_tb=None, ruta_gastos=None, p
     ingresos_brutos = 0.0
     devoluciones = 0.0
     ventas_por_sede = {}
+    ventas_netas_por_sede = {}
+    ingresos_reales_4135 = 0.0
+    tb_data = None
 
     if ruta_ventas and os.path.exists(ruta_ventas):
         try:
-            wb_v = openpyxl.load_workbook(ruta_ventas, data_only=True)
-            ws_v = None
-            for name in ['Detalle Ventas', 'Detalle', 'Ventas', 'Libro', 'Sheet1', 'Hoja1']:
-                if name in wb_v.sheetnames:
-                    ws_v = wb_v[name]; break
-            if not ws_v: ws_v = wb_v.active
-
-            h_row = 1
-            num_col, tot_col, cc_col = 1, 7, 3
-            for r in range(1, min(15, ws_v.max_row + 1)):
-                row_vals = [str(ws_v.cell(r, c).value or '').lower() for c in range(1, min(20, ws_v.max_column + 1))]
-                if any('número' in v or 'numero' in v for v in row_vals):
-                    h_row = r
-                    for idx, v in enumerate(row_vals, 1):
-                        if 'número' in v or 'numero' in v: num_col = idx
-                        elif 'total con signo' in v or 'total' in v: tot_col = idx
-                        elif 'centro de costo' in v or 'centro' in v: cc_col = idx
-                    break
-
-            for r in range(h_row + 1, ws_v.max_row + 1):
-                num = str(ws_v.cell(r, num_col).value or '').strip()
-                if not num: continue
-                raw_val = ws_v.cell(r, tot_col).value
-                try: val = float(raw_val or 0.0)
-                except: val = 0.0
-                cc = str(ws_v.cell(r, cc_col).value or 'SIN ASIGNAR').strip()
-
-                is_nc = num.upper().startswith(('NC', 'NCC')) or val < 0
-                if is_nc:
-                    devoluciones += abs(val)
-                else:
-                    ingresos_brutos += val
-                    ventas_por_sede[cc] = ventas_por_sede.get(cc, 0.0) + val
-            wb_v.close()
+            # Usar el MISMO motor de clasificación dinámica que el informe individual para paridad 100% exacta
+            res_v = procesar_informe_ventas_asiento(
+                ruta_entrada=ruta_ventas,
+                ruta_tb=ruta_tb,
+                solo_metricas=True
+            )
+            ingresos_brutos = float(res_v.get('ingresos_brutos', 0.0))
+            devoluciones = float(res_v.get('devoluciones', 0.0))
+            ventas_por_sede = dict(res_v.get('ventas_por_sede', {}))
+            ventas_netas_por_sede = dict(res_v.get('ventas_netas_por_sede', {}))
+            ingresos_reales_4135 = float(res_v.get('ingresos_reales_4135', 0.0))
+            tb_data = res_v.get('tb_data')
         except Exception as e_v:
             print(f"Advertencia al leer ventas de {periodo}: {e_v}")
 
@@ -6050,22 +6387,45 @@ def extraer_metricas_periodo(ruta_ventas=None, ruta_tb=None, ruta_gastos=None, p
     int_tb = 0.0
     gastos_tb_sin_int = 0.0
 
+    cfg_vend_m = cargar_config_vendedores()
+    cuentas_excluidas_m = [str(x).strip() for x in cfg_vend_m.get("cuentas_excluidas_gastos", ["53152001"]) if str(x).strip()]
+
+    def _esta_excluida_m(c_code):
+        c_clean = str(c_code).strip()
+        if c_clean == "53052001":
+            return False
+        for excl in cuentas_excluidas_m:
+            ex_clean = str(excl).strip()
+            if ex_clean and (c_clean == ex_clean or c_clean.startswith(ex_clean)):
+                return True
+        return False
+
     if ruta_tb and os.path.exists(ruta_tb):
         try:
-            tb_data = leer_trial_balance_odoo(ruta_tb)
+            if tb_data is None:
+                tb_data = leer_trial_balance_odoo(ruta_tb)
             costo_ventas = tb_data.get('costo_total_61', 0.0)
             otros_ingresos = tb_data.get('total_otros_ingresos', 0.0)
             if not ingresos_brutos:
-                devoluciones = tb_data.get('dev_4175', 0.0)
-                ingresos_brutos = tb_data.get('total_ventas_brutas', 0.0)
+                pyg_tb = tb_data.get('pyg_resumen', {})
+                devoluciones = abs(pyg_tb.get('dev_4175_net', tb_data.get('dev_4175', 0.0)))
+                ingresos_brutos = pyg_tb.get('ing_41_bruto', tb_data.get('total_ventas_brutas', 0.0))
 
             cuentas = tb_data.get('cuentas', {})
-            g_51 = sum(c.get('debit', 0.0) - c.get('credit', 0.0) for code, c in cuentas.items() if code.startswith('51'))
-            g_52 = sum(c.get('debit', 0.0) - c.get('credit', 0.0) for code, c in cuentas.items() if code.startswith('52'))
-            g_53 = sum(c.get('debit', 0.0) - c.get('credit', 0.0) for code, c in cuentas.items() if code.startswith('53'))
-            c_int = cuentas.get('53052001', {})
-            int_tb = c_int.get('debit', 0.0) - c_int.get('credit', 0.0)
-            gastos_tb_sin_int = (g_51 + g_52 + g_53) - int_tb
+            keys_5 = [k for k in cuentas.keys() if len(str(k)) >= 6 and str(k).isdigit() and str(k).startswith('5')]
+            tot_5_tb = 0.0
+            for code in keys_5:
+                if _esta_excluida_m(code):
+                    continue
+                is_parent = any(other != code and other.startswith(code) for other in keys_5)
+                if is_parent and len(code) < 8:
+                    continue
+                c = cuentas[code]
+                net = float(c.get('debit', 0.0)) - float(c.get('credit', 0.0))
+                tot_5_tb += net
+                if code == '53052001':
+                    int_tb += net
+            gastos_tb_sin_int = tot_5_tb - int_tb
         except Exception as e_tb:
             print(f"Advertencia al leer TB de {periodo}: {e_tb}")
 
@@ -6075,66 +6435,10 @@ def extraer_metricas_periodo(ruta_ventas=None, ruta_tb=None, ruta_gastos=None, p
 
     if ruta_gastos and os.path.exists(ruta_gastos):
         try:
-            sedes_keys = [
-                ('San jose', 'San José'),
-                ('GRANADA MOBILITY', 'Granada Mobility'),
-                ('SAN MARTIN', 'San Martín'),
-                ('VILLAVICENCIO', 'Villavicencio'),
-                ('PUERTO INIRIDA', 'Puerto Inírida'),
-                ('GRANADA TVS', 'Granada TVS'),
-                ('CARREÑO', 'Carreño')
-            ]
-            # Cargar configuración de cuentas de gastos excluidas
-            cfg_vend_m = cargar_config_vendedores()
-            cuentas_excluidas_m = [str(x).strip() for x in cfg_vend_m.get("cuentas_excluidas_gastos", ["53152001"]) if str(x).strip()]
-
-            def _esta_excluida_m(c_code):
-                c_clean = str(c_code).strip()
-                if c_clean == "53052001":
-                    return False
-                for excl in cuentas_excluidas_m:
-                    ex_clean = str(excl).strip()
-                    if ex_clean and (c_clean == ex_clean or c_clean.startswith(ex_clean)):
-                        return True
-                return False
-
-            wb_g = openpyxl.load_workbook(ruta_gastos, data_only=True)
-            if 'Consolidado' in wb_g.sheetnames:
-                ws_c = wb_g['Consolidado']
-                tot_5 = 0.0
-                int_g = 0.0
-                for row in ws_c.iter_rows(min_row=4, values_only=True):
-                    code = str(row[0] or '').strip()
-                    deb = float(row[4] or 0.0)
-                    cred = float(row[5] or 0.0)
-                    net = deb - cred
-                    if code.startswith('5'):
-                        if _esta_excluida_m(code):
-                            continue
-                        tot_5 += net
-                        if code == '53052001':
-                            int_g += net
-                gastos_sin_int = tot_5 - int_g
-                intereses_deuda = int_g
-
-            for s_sh, s_nom in sedes_keys:
-                if s_sh in wb_g.sheetnames:
-                    ws_s = wb_g[s_sh]
-                    s_tot = 0.0
-                    s_int = 0.0
-                    for row in ws_s.iter_rows(min_row=4, values_only=True):
-                        code = str(row[0] or '').strip()
-                        deb = float(row[4] or 0.0)
-                        cred = float(row[5] or 0.0)
-                        net = deb - cred
-                        if code.startswith('5'):
-                            if _esta_excluida_m(code):
-                                continue
-                            s_tot += net
-                            if code == '53052001':
-                                s_int += net
-                    gastos_por_sede[s_nom] = s_tot - s_int
-            wb_g.close()
+            datos_g = _leer_libro_gastos_por_cc(ruta_gastos, ruta_tb=ruta_tb, tb_data=tb_data)
+            gastos_sin_int = datos_g["gastos_sin_int"]
+            intereses_deuda = datos_g["intereses_deuda"]
+            gastos_por_sede = datos_g["gastos_por_sede"]
         except Exception as e_g:
             print(f"Advertencia al leer Gastos CC de {periodo}: {e_g}")
 
@@ -6142,21 +6446,24 @@ def extraer_metricas_periodo(ruta_ventas=None, ruta_tb=None, ruta_gastos=None, p
     utilidad_bruta = ingresos_netos - costo_ventas
     utilidad_operacional = utilidad_bruta - gastos_sin_int
     utilidad_neta = utilidad_operacional - intereses_deuda
+    resultado_integral = utilidad_neta + otros_ingresos
 
     return {
         'periodo': periodo,
-        'ingresos_brutos': ingresos_brutos,
-        'devoluciones': -devoluciones,
-        'ingresos_netos': ingresos_netos,
-        'costo_ventas': costo_ventas,
-        'utilidad_bruta': utilidad_bruta,
-        'gastos_sin_int': gastos_sin_int,
-        'utilidad_operacional': utilidad_operacional,
-        'intereses_deuda': intereses_deuda,
-        'utilidad_neta': utilidad_neta,
-        'otros_ingresos': otros_ingresos,
+        'ingresos_brutos': round(ingresos_brutos, 2),
+        'devoluciones': round(-devoluciones, 2),
+        'ingresos_netos': round(ingresos_netos, 2),
+        'costo_ventas': round(costo_ventas, 2),
+        'utilidad_bruta': round(utilidad_bruta, 2),
+        'gastos_sin_int': round(gastos_sin_int, 2),
+        'utilidad_operacional': round(utilidad_operacional, 2),
+        'intereses_deuda': round(intereses_deuda, 2),
+        'utilidad_neta': round(utilidad_neta, 2),
+        'otros_ingresos': round(otros_ingresos, 2),
+        'resultado_integral': round(resultado_integral, 2),
         'gastos_por_sede': gastos_por_sede,
-        'ventas_por_sede': ventas_por_sede
+        'ventas_por_sede': ventas_por_sede,
+        'ventas_netas_por_sede': ventas_netas_por_sede,
     }
 
 
@@ -6259,6 +6566,8 @@ def procesar_comparativo_multi_mes(lista_periodos, ruta_salida=None):
         ('(=) UTILIDAD OPERACIONAL', 'utilidad_operacional', f_op_bold, fill_mint, b_thin, NF_CURR),
         ('(-) Intereses Financieros (Cuenta 53052001)', 'intereses_deuda', f_int_bold, fill_blush, b_thin, NF_CURR),
         ('(=) UTILIDAD / RESULTADO NETO', 'utilidad_neta', f_net_bold, fill_net, b_double, NF_CURR),
+        ('(+) Otros Ingresos del Balance (4180 / 42 / 4275)', 'otros_ingresos', f_dat, None, b_thin, NF_CURR),
+        ('(=) RESULTADO INTEGRAL CONSOLIDADO', 'resultado_integral', f_net_bold, fill_net, b_double, NF_CURR),
     ]
 
     curr_r = 6
@@ -6281,6 +6590,8 @@ def procesar_comparativo_multi_mes(lista_periodos, ruta_salida=None):
                 c_v = ws.cell(curr_r, c_i, f'={col_l}{row_refs["utilidad_bruta"]}-{col_l}{row_refs["gastos_sin_int"]}')
             elif key == 'utilidad_neta':
                 c_v = ws.cell(curr_r, c_i, f'={col_l}{row_refs["utilidad_operacional"]}-{col_l}{row_refs["intereses_deuda"]}')
+            elif key == 'resultado_integral':
+                c_v = ws.cell(curr_r, c_i, f'={col_l}{row_refs["utilidad_neta"]}+{col_l}{row_refs["otros_ingresos"]}')
             else:
                 c_v = ws.cell(curr_r, c_i, p.get(key, 0.0))
 
@@ -6301,7 +6612,8 @@ def procesar_comparativo_multi_mes(lista_periodos, ruta_salida=None):
     margenes = [
         ('Margen Bruto (%)', 'utilidad_bruta'),
         ('Margen Operacional (%)', 'utilidad_operacional'),
-        ('Margen Neto (%)', 'utilidad_neta')
+        ('Margen Neto (%)', 'utilidad_neta'),
+        ('Margen Integral Consolidado (%)', 'resultado_integral'),
     ]
     r_net_in = row_refs['ingresos_netos']
     for m_lbl, m_key in margenes:
@@ -6312,15 +6624,32 @@ def procesar_comparativo_multi_mes(lista_periodos, ruta_salida=None):
         for idx in range(n_per + 1):
             c_i = 3 + idx
             col_l = get_column_letter(c_i)
-            c_m = ws.cell(curr_r, c_i, f'={col_l}{m_r}/{col_l}{r_net_in}')
+            c_m = ws.cell(curr_r, c_i, f'=IFERROR({col_l}{m_r}/{col_l}{r_net_in},0)')
             c_m.font = f_dat_bold; c_m.border = b_thin; c_m.number_format = NF_PCT; c_m.alignment = Alignment(horizontal='right', vertical='center')
             if idx == n_per: c_m.fill = fill_total
         curr_r += 1
 
     ws.column_dimensions['A'].width = 3
-    ws.column_dimensions['B'].width = 46
+    ws.column_dimensions['B'].width = 48
     for idx in range(n_per + 2):
         ws.column_dimensions[get_column_letter(3 + idx)].width = 24
+
+    # Construir lista dinámica de sedes presentes en los períodos analizados (cero hardcoding)
+    orden_preferido = [
+        'San José', 'Granada Mobility', 'San Martín', 'Villavicencio',
+        'Puerto Inírida', 'Granada TVS', 'Carreño'
+    ]
+    sedes_set = set()
+    for p in periodos_data:
+        sedes_set.update(p.get('gastos_por_sede', {}).keys())
+        sedes_set.update(p.get('ventas_por_sede', {}).keys())
+    sedes_nombres = [s for s in orden_preferido if s in sedes_set]
+    sedes_extra = sorted(s for s in sedes_set if s not in orden_preferido and s != 'Sin Asignar / Corporativo')
+    sedes_nombres.extend(sedes_extra)
+    if 'Sin Asignar / Corporativo' in sedes_set:
+        sedes_nombres.append('Sin Asignar / Corporativo')
+    if not sedes_nombres:
+        sedes_nombres = list(orden_preferido)
 
     # ── HOJA 2: COMPARATIVO GASTOS POR SEDE ──
     ws_g = wb.create_sheet('Comparativo Gastos por Sede')
@@ -6342,9 +6671,6 @@ def procesar_comparativo_multi_mes(lista_periodos, ruta_salida=None):
     c_g_tot = ws_g.cell(5, c_tot_idx, 'TOTAL ACUMULADO')
     c_g_tot.font = f_hdr; c_g_tot.fill = fill_sub_hdr; c_g_tot.border = b_thin; c_g_tot.alignment = Alignment(horizontal='right', vertical='center')
 
-    sedes_nombres = [
-        'San José', 'Granada Mobility', 'San Martín', 'Villavicencio', 'Puerto Inírida', 'Granada TVS', 'Carreño'
-    ]
     r_g = 6
     for s_nom in sedes_nombres:
         ws_g.row_dimensions[r_g].height = 22
@@ -6381,7 +6707,7 @@ def procesar_comparativo_multi_mes(lista_periodos, ruta_salida=None):
     ws_v = wb.create_sheet('Comparativo Ventas por Sede')
     ws_v.sheet_view.showGridLines = True
     ws_v.cell(2, 2, 'DISTRIBUCIÓN Y COMPARATIVO DE VENTAS BRUTAS POR SEDE').font = f_title
-    ws_v.cell(3, 2, 'Facturación comercial bruta por Centro de Costo a través de los períodos analizados').font = f_sub
+    ws_v.cell(3, 2, 'Facturación comercial bruta (Base Imponible sin IVA) por Centro de Costo a través de los períodos analizados').font = f_sub
     ws_v.row_dimensions[2].height = 22
     ws_v.row_dimensions[3].height = 18
 
@@ -6403,13 +6729,15 @@ def procesar_comparativo_multi_mes(lista_periodos, ruta_salida=None):
         c_s = ws_v.cell(r_v, 2, s_nom)
         c_s.font = f_dat_bold; c_s.border = b_thin; c_s.alignment = Alignment(horizontal='left', vertical='center')
 
+        s_ck, _ = _normalizar_nombre_sede(s_nom)
         for idx, p in enumerate(periodos_data):
             c_i = 3 + idx
             val = 0.0
             for k_s, v_s in p.get('ventas_por_sede', {}).items():
-                if s_nom.upper() in k_s.upper() or k_s.upper() in s_nom.upper():
+                k_ck, _ = _normalizar_nombre_sede(k_s)
+                if k_ck == s_ck:
                     val += v_s
-            c = ws_v.cell(r_v, c_i, val)
+            c = ws_v.cell(r_v, c_i, round(val, 2))
             c.font = f_dat; c.border = b_thin; c.number_format = NF_CURR; c.alignment = Alignment(horizontal='right', vertical='center')
 
         first_c = get_column_letter(3)
@@ -6751,17 +7079,20 @@ def procesar_informe_solo_balance(ruta_tb, ruta_salida=None, ruta_gastos=None):
     gastos_incluidos = False
     if ruta_gastos and os.path.exists(ruta_gastos):
         try:
-            df_g = _leer_excel_inteligente(ruta_gastos)
-            if df_g is not None and not df_g.empty:
-                ws4 = wb.create_sheet(title="Gastos CC (Adjunto)")
-                ws4.views.sheetView[0].showGridLines = False
-                for c_idx, col_name in enumerate(df_g.columns, start=1):
-                    c = ws4.cell(1, c_idx, str(col_name))
-                    c.font = f_hdr; c.fill = fill_hdr; c.alignment = a_center; c.border = b_thin
-                for r_i, row_vals in enumerate(df_g.itertuples(index=False), start=2):
-                    for c_i, val in enumerate(row_vals, start=1):
-                        ws4.cell(r_i, c_i, val if pd.notna(val) else "")
-                gastos_incluidos = True
+            datos_g = _leer_libro_gastos_por_cc(ruta_gastos, ruta_tb=ruta_tb, tb_data=tb_data)
+            periodo_lbl_sb = _detectar_periodo(ruta_gastos=ruta_gastos, ruta_tb=ruta_tb)
+            ws4 = wb.create_sheet(title="Gastos por Centro Costo")
+            _style_pastel_gastos(
+                ws4,
+                datos_g["accounts_51"],
+                datos_g["accounts_52"],
+                datos_g["accounts_53"],
+                datos_g["sede_data"],
+                datos_g["sedes_keys"],
+                periodo_label=periodo_lbl_sb
+            )
+            ws4.views.sheetView[0].showGridLines = False
+            gastos_incluidos = True
         except Exception as e_g:
             print(f"Nota adjuntando gastos en modo solo balance: {e_g}")
 
